@@ -2,11 +2,18 @@
 
 QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（library）workspace**，定位为面向多语言量子 SDK、编译器与开发工具（LSP / Linter / Formatter）的前端基础设施。
 
+## 动态多智能体协作
+
+- 主会话和 `.codex/agents/` 下的六个角色统一使用 GPT-6.3 Astra。主会话直接完成简单任务，有独立子任务或需要独立复核时，请按需调用子智能体。子智能体不再分派。
+- 按任务选择 `agent_type`。定位问题用 `explorer`，跨模块设计用 `architect`，实现用 `worker`，回归验证用 `tester`，独立审查用 `reviewer`，文档与示例用 `docs`。根据新发现增减角色，无需每次启动全部六个。
+- 独立任务使用 `fork_turns="none"` 并行执行，在分派时写明目标、必要上下文、可写文件和验收条件。依赖前序结果的任务等交接后再启动。同一文件同时只允许一个写入者。所有角色遵守下方的确认要求。
+- 主会话汇总证据，将失败或审查问题交回负责人修复，复验后再交付。并发受限时分批执行，无法调度时由主会话接手并说明。
+
 ## 验证命令
 
 小步改动优先跑单包，完成任务前跑全量检查：
 
-- 单包测试：`cargo test -p <crate>`（`qasmkit` / `qasmkit-common` / `qasmkit-qasm2` / `qasmkit-qasm3`）
+- 单包测试：`cargo test -p <crate>`（`qasmkit` / `qasmkit-common` / `qasmkit-ir` / `qasmkit-qasm2` / `qasmkit-qasm3`）
 - 全量测试：`cargo test --workspace`
 - 静态检查：`cargo clippy --workspace --all-targets`
 - 格式检查：`cargo fmt --all -- --check`（自动格式化：`cargo fmt --all`）
@@ -15,10 +22,12 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 
 根目录 `src/lib.rs` 是对外门面库（facade crate），保留为 library，不要改为可执行程序或纯 virtual workspace。
 
-- `qasmkit-common`：仅放 QASM 2 与 QASM 3 确定共享的基础原语（源码定位、诊断、版本表示、`include` 抽象）。**禁止**放入任一版本专属的 Token、AST、符号表或语义逻辑。
-- `qasmkit-qasm2`：独立的 OpenQASM 2.0 前端。**仅可依赖** `qasmkit-common`，**禁止**依赖 `qasmkit-qasm3`。
-- `qasmkit-qasm3`：独立的 OpenQASM 3.x 前端。**仅可依赖** `qasmkit-common`，**禁止**依赖 `qasmkit-qasm2`。
-- `qasmkit`（根 crate）：对外统一 re-export 子 crate，承载未来的跨版本入口与转换；不要在此堆放具体版本的解析或语义实现。
+- `qasmkit-common`：仅放 QASM 2 与 QASM 3 确定共享的基础原语（源码定位、诊断、版本表示、任意宽无符号整数、`include` 抽象）。**禁止**放入任一版本专属的 Token、AST、符号表或语义逻辑。
+- `qasmkit-ir`：语言无关的中间表示、构造、校验、分析与变换。仅依赖 `qasmkit-common`，禁止依赖具体语言前端。
+- `qasmkit-qasm2`：独立的 OpenQASM 2.0 前端，负责解析、语义分析、源码生成和与 IR 的双向转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm3`。
+- `qasmkit-qasm3`：独立的 OpenQASM 3.x 前端，负责本语言的前端处理和与 IR 的转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm2`。
+- `qasmkit`（根 crate）：统一导出子 crate，承载跨语言工作流编排。具体语言的解析、语义、生成和 IR 转换由相应前端实现。
+- 各 crate 显式声明直接使用的依赖，禁止通过 IR 转导公共基础设施来规避直接依赖。
 
 ## 关键设计约束
 

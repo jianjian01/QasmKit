@@ -1853,6 +1853,26 @@ g(pi) a[0];
     let huge_out = analyze("huge.qasm", &huge_src);
     let huge_verified = huge_out.verified().expect("valid huge register");
     assert_eq!(huge_verified.total_qubits(), usize::MAX);
+    let mut iter = huge_verified
+        .iter_expanded(&huge_verified.operations()[0])
+        .ops;
+    assert_eq!(iter.try_next(usize::MAX).unwrap_err().required, usize::MAX);
+    assert_eq!(iter.len(), 1);
+    let small = analyze("small", "qreg q[2]; barrier q; reset q;");
+    let program = small.verified().unwrap();
+    let mut iter = program.iter_expanded(&program.operations()[0]).ops;
+    assert_eq!(iter.try_next(1).unwrap_err().required, 2);
+    assert_eq!(iter.len(), 1);
+    assert!(
+        matches!(iter.try_next(2), Ok(Some(ExpandedOp::Barrier { qubits, .. })) if qubits.len() == 2)
+    );
+    assert!(iter.try_next(0).unwrap().is_none());
+    let mut reset = program.iter_expanded(&program.operations()[1]).ops;
+    assert!(matches!(
+        reset.try_next(0),
+        Ok(Some(ExpandedOp::Reset { .. }))
+    ));
+    assert_eq!(reset.len(), 1);
     if let ResolvedOp::Barrier { targets, .. } = &huge_verified.operations()[0] {
         let first_three: Vec<usize> = huge_verified
             .iter_barrier_qubits(targets)

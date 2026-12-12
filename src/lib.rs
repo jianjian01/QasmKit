@@ -4,8 +4,7 @@
 //! compilers, simulators, linters, and language servers (LSP):
 //!
 //! - **Decoupled frontends**: OpenQASM 2 ([`qasm2`]) and OpenQASM 3 ([`qasm3`])
-//!   are implemented independently and share only version-agnostic primitives in
-//!   [`common`].
+//!   are implemented independently and do not depend on each other.
 //! - **Panic-free parsing & error recovery**: arbitrary malformed input produces
 //!   structured diagnostics and partial ASTs instead of panicking.
 //! - **No filesystem coupling**: `include` resolution is injected via
@@ -18,9 +17,12 @@
 //!
 //! - [`common`]: source maps, byte/line/UTF-16 positions, diagnostics and
 //!   text/ANSI rendering, version representation, and `include` resolvers.
+//! - [`ir`]: language-independent circuits, construction, verification,
+//!   gate inlining, basis decomposition, and circuit statistics.
 //! - [`qasm2`]: complete OpenQASM 2 frontend (lexer, parser, `include` expander,
 //!   embedded `qelib1.inc`, semantic analyzer, broadcast expansion, builder, and
-//!   canonical strict OpenQASM 2.0 emitter).
+//!   canonical strict OpenQASM 2.0 emitter),
+//!   with IR conversion via [`qasm2::to_ir`] and [`qasm2::from_ir`].
 //! - [`qasm3`]: reserved crate for the upcoming OpenQASM 3 frontend.
 //!
 //! # Examples
@@ -62,6 +64,22 @@
 //! assert_eq!(expanded_count, 4);
 //! ```
 //!
+//! Inlining a custom gate, measuring logical depth, and exporting the result:
+//!
+//! ```
+//! use qasmkit::{ir, qasm2};
+//!
+//! let src = "OPENQASM 2.0; gate pair a,b { U(pi/2,0,pi) a; CX a,b; } qreg q[2]; pair q[0],q[1];";
+//! let parsed = qasm2::analyze("pair.qasm", src);
+//! let circuit = qasm2::to_ir(parsed.verified().unwrap(), &Default::default()).unwrap();
+//! let flat = ir::inline_gates(&circuit, &Default::default()).unwrap();
+//! let stats = ir::analyze_stats(&flat, &Default::default()).unwrap();
+//! assert_eq!(stats.depth, ir::DepthEstimate::Exact(2));
+//! let lifted = qasm2::from_ir(&flat, &Default::default()).unwrap();
+//! let text = qasm2::emit(&lifted.into_program()).unwrap();
+//! assert!(qasm2::analyze("flat.qasm", &text).verified().is_some());
+//! ```
+//!
 //! Resolving custom `include` files in memory and normalizing lenient source
 //! into strict OpenQASM 2.0:
 //!
@@ -99,7 +117,9 @@
 
 /// Shared version-agnostic primitives (spans, source maps, diagnostics, `include` resolvers).
 pub use qasmkit_common as common;
-/// OpenQASM 2 frontend (lexer, parser, expander, semantic analyzer, builder, and emitter).
+/// Language-independent circuit representation and validation.
+pub use qasmkit_ir as ir;
+/// OpenQASM 2 frontend (lexer, parser, expander, semantic analyzer, builder, emitter, and IR conversion).
 pub use qasmkit_qasm2 as qasm2;
 /// OpenQASM 3 frontend (reserved for upcoming implementation).
 pub use qasmkit_qasm3 as qasm3;

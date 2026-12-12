@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 qasmkit-common.workspace = true
+qasmkit-ir.workspace = true

@@ -1,6 +1,7 @@
 //! Arbitrary-width canonical unsigned base-10 integer representation.
 
 use std::cmp::Ordering;
+use std::collections::TryReserveError;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
@@ -33,7 +34,7 @@ const LOG2_10_DEN: u128 = 1_000_000_000;
 /// # Examples
 ///
 /// ```
-/// use qasmkit_qasm2::UnsignedInt;
+/// use qasmkit_common::UnsignedInt;
 ///
 /// let a = UnsignedInt::from(42u64);
 /// let b: UnsignedInt = "100".parse().unwrap();
@@ -68,6 +69,14 @@ impl UnsignedInt {
         &self.digits
     }
 
+    /// Fallibly clones the underlying digit buffer without aborting on OOM.
+    pub fn try_clone(&self) -> Result<Self, TryReserveError> {
+        let mut digits = String::new();
+        digits.try_reserve_exact(self.digits.len())?;
+        digits.push_str(&self.digits);
+        Ok(Self { digits })
+    }
+
     /// Returns `true` if this integer equals zero.
     pub fn is_zero(&self) -> bool {
         self.digits == "0"
@@ -90,8 +99,21 @@ impl UnsignedInt {
     /// computing the exact binary bit length in `O(d^2)` worst-case time when
     /// `bits` lands on the boundary for a `d`-digit integer.
     pub fn exceeds_bit_width(&self, bits: usize) -> bool {
+        self.exceeds_bit_width_with_budget(bits, &mut None)
+            .unwrap_or(false)
+    }
+
+    /// Exact comparison with a shared limit on decimal limb visits.
+    /// Each group of up to nine digits costs one unit to pack and one per
+    /// division pass while active. Fast comparisons cost nothing. Returns
+    /// `None` before a pass would exceed the budget. `None` as input is unlimited.
+    pub fn exceeds_bit_width_with_budget(
+        &self,
+        bits: usize,
+        remaining: &mut Option<usize>,
+    ) -> Option<bool> {
         if self.digits == "0" {
-            return false;
+            return Some(false);
         }
         let d = self.digits.len() as u128;
         let bits_u128 = bits as u128;
@@ -100,30 +122,42 @@ impl UnsignedInt {
             .and_then(|p| p.checked_add(LOG2_10_DEN - 1))
             .is_some_and(|p| bits_u128 >= p / LOG2_10_DEN)
         {
-            return false;
+            return Some(false);
         }
         if (d - 1)
             .checked_mul(LOG2_10_NUM_LO)
             .is_none_or(|p| p / LOG2_10_DEN >= bits_u128)
         {
-            return true;
+            return Some(true);
         }
         if let Some(value) = self.to_u128() {
             let bit_len = (128 - value.leading_zeros()) as usize;
-            return bit_len > bits;
+            return Some(bit_len > bits);
         }
-        self.bit_len_exceeds(bits)
+        // Compare the leading digits against outward-rounded bounds on 2^bits.
+        // Only numbers extremely close to a power of two need long division.
+        let prefix = self.digits[..18].parse::<u128>().ok()?;
+        let key = (self.digits.len() - 18, prefix);
+        if key < power_bound(bits, false) {
+            return Some(false);
+        }
+        if key > power_bound(bits, true) {
+            return Some(true);
+        }
+        self.bit_len_exceeds(bits, remaining)
     }
 
     /// Computes exact binary width via repeated division by `2^32` on base-`10^9` limbs,
     /// terminating early once the width exceeds `bits`.
-    fn bit_len_exceeds(&self, bits: usize) -> bool {
+    fn bit_len_exceeds(&self, bits: usize, remaining: &mut Option<usize>) -> Option<bool> {
         let bytes = self.digits.as_bytes();
         let first_len = match bytes.len() % DIGITS_PER_LIMB {
             0 => DIGITS_PER_LIMB,
             rem => rem,
         };
-        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(DIGITS_PER_LIMB));
+        let count = bytes.len().div_ceil(DIGITS_PER_LIMB);
+        charge(remaining, count)?;
+        let mut limbs = Vec::with_capacity(count);
         limbs.push(parse_limb(&bytes[..first_len]));
         let mut offset = first_len;
         while offset < bytes.len() {
@@ -137,10 +171,11 @@ impl UnsignedInt {
             if limbs.len() - start == 1 {
                 let top = limbs[start];
                 let top_bits = (32 - top.leading_zeros()) as usize;
-                return total_bits.checked_add(top_bits).is_none_or(|w| w > bits);
+                return Some(total_bits.checked_add(top_bits).is_none_or(|w| w > bits));
             }
             // Maximum `cur` is (2^32 - 1) * 10^9 + (10^9 - 1) < 4.3e18 < u64::MAX.
             let mut rem: u64 = 0;
+            charge(remaining, limbs.len() - start)?;
             for limb in &mut limbs[start..] {
                 let cur = rem * LIMB_BASE + u64::from(*limb);
                 *limb = (cur >> 32) as u32;
@@ -151,20 +186,56 @@ impl UnsignedInt {
             }
             if start < limbs.len() {
                 let Some(next_bits) = total_bits.checked_add(32) else {
-                    return true;
+                    return Some(true);
                 };
                 total_bits = next_bits;
                 // A non-empty remaining quotient contributes at least one additional bit.
                 if total_bits >= bits {
-                    return true;
+                    return Some(true);
                 }
             } else {
                 let top_bits = (64 - rem.leading_zeros()) as usize;
-                return total_bits.checked_add(top_bits).is_none_or(|w| w > bits);
+                return Some(total_bits.checked_add(top_bits).is_none_or(|w| w > bits));
             }
         }
-        false
+        Some(false)
     }
+}
+
+fn charge(remaining: &mut Option<usize>, amount: usize) -> Option<()> {
+    if let Some(left) = remaining {
+        *left = left.checked_sub(amount)?;
+    }
+    Some(())
+}
+
+// Return (decimal exponent, 18-digit significand). Start at 1 x 10^17,
+// accounting for the scale implicitly until the power reaches 18 digits.
+// Each step squares the previous bound and optionally doubles it, then
+// rounds in the same direction. Products stay below 2 x 10^36.
+fn power_bound(bits: usize, round_up: bool) -> (usize, u128) {
+    const SCALE: u128 = 100_000_000_000_000_000;
+    let mut sig = SCALE;
+    let mut exp = 0usize;
+    for shift in (0..usize::BITS - bits.leading_zeros()).rev() {
+        let product = (sig * sig) << ((bits >> shift) & 1);
+        exp *= 2;
+        let mut divisor = SCALE;
+        while product >= divisor * SCALE * 10 {
+            divisor *= 10;
+            exp += 1;
+        }
+        sig = if round_up {
+            product.div_ceil(divisor)
+        } else {
+            product / divisor
+        };
+        if sig == SCALE * 10 {
+            sig = SCALE;
+            exp += 1;
+        }
+    }
+    (exp.saturating_sub(17), sig)
 }
 
 impl fmt::Display for UnsignedInt {
@@ -288,13 +359,13 @@ mod tests {
         assert!(max_256.exceeds_bit_width(255));
         assert!(pow_256.exceeds_bit_width(256));
         assert!(!pow_256.exceeds_bit_width(257));
-        assert!(!max_256.bit_len_exceeds(256));
-        assert!(pow_256.bit_len_exceeds(256));
+        assert!(!max_256.bit_len_exceeds(256, &mut None).unwrap());
+        assert!(pow_256.bit_len_exceeds(256, &mut None).unwrap());
 
         // 2^32 - 1 and 2^32 directly against the limb path.
-        assert!(!uint("4294967295").bit_len_exceeds(32));
-        assert!(uint("4294967296").bit_len_exceeds(32));
-        assert!(!uint("4294967296").bit_len_exceeds(33));
+        assert!(!uint("4294967295").bit_len_exceeds(32, &mut None).unwrap());
+        assert!(uint("4294967296").bit_len_exceeds(32, &mut None).unwrap());
+        assert!(!uint("4294967296").bit_len_exceeds(33, &mut None).unwrap());
 
         // Short-circuits instantaneously on huge widths or huge digit strings.
         assert!(!pow_256.exceeds_bit_width(1_000_000_000));
@@ -316,11 +387,19 @@ mod tests {
             let expected_bits = ((d as f64) * std::f64::consts::LOG2_10).floor() as usize + 1;
             assert!(ten_pow.exceeds_bit_width(expected_bits - 1), "10^{d}");
             assert!(!ten_pow.exceeds_bit_width(expected_bits), "10^{d}");
-            assert!(ten_pow.bit_len_exceeds(expected_bits - 1), "10^{d}");
-            assert!(!ten_pow.bit_len_exceeds(expected_bits), "10^{d}");
+            assert!(
+                ten_pow
+                    .bit_len_exceeds(expected_bits - 1, &mut None)
+                    .unwrap(),
+                "10^{d}"
+            );
+            assert!(
+                !ten_pow.bit_len_exceeds(expected_bits, &mut None).unwrap(),
+                "10^{d}"
+            );
             assert_eq!(
                 below.exceeds_bit_width(expected_bits - 1),
-                below.bit_len_exceeds(expected_bits - 1)
+                below.bit_len_exceeds(expected_bits - 1, &mut None).unwrap()
             );
             assert!(!below.exceeds_bit_width(expected_bits));
         }
@@ -360,6 +439,17 @@ mod tests {
                 assert!(max.exceeds_bit_width(exp - 1), "2^{exp} - 1");
             }
         }
+    }
+
+    #[test]
+    fn exact_division_charges_packing_and_each_active_limb() {
+        let n = uint("340282366920938463463374607431768211456");
+        // 5 limbs to pack, then 5, 4, 3 and 2 on successive passes.
+        let mut left = Some(19);
+        assert_eq!(n.exceeds_bit_width_with_budget(128, &mut left), Some(true));
+        assert_eq!(left, Some(0));
+        assert_eq!(n.exceeds_bit_width_with_budget(128, &mut Some(18)), None);
+        assert_eq!(n.try_clone().unwrap(), n);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! OpenQASM 2 frontend for QasmKit.
 //!
-//! This crate provides a zero-dependency, filesystem-free, panic-free OpenQASM 2
+//! This crate provides a filesystem-independent OpenQASM 2.0
 //! pipeline organized into composable stages:
 //!
 //! 1. **Lexing** ([`lex`], [`lex_with_options`], [`lex_in_source`]): scans source
@@ -16,6 +16,17 @@
 //! 5. **Building & emission** ([`ProgramBuilder`], [`emit()`], [`emit_program`],
 //!    [`emit_resolved`]): constructs synthetic circuits and emits canonical strict
 //!    OpenQASM 2.0 source text.
+//! 6. **IR conversion** ([`to_ir`], [`VerifiedProgram::to_ir`], [`from_ir`]):
+//!    lower a verified program to verified IR or build an OpenQASM 2 AST from IR.
+//!
+//! ```
+//! use qasmkit_qasm2::{analyze, emit, from_ir};
+//! let parsed = analyze("reset.qasm", "OPENQASM 2.0; qreg q[1]; reset q;");
+//! let ir = parsed.verified().unwrap().to_ir(&Default::default()).unwrap();
+//! let output = from_ir(&ir, &Default::default()).unwrap();
+//! let text = emit(&output.into_program()).unwrap();
+//! assert!(analyze("out.qasm", &text).verified().is_some());
+//! ```
 //!
 //! Most callers start with the one-shot [`analyze`] / [`analyze_with_options`]
 //! entry points, or [`ProgramBuilder`] + [`emit()`] when generating circuits.
@@ -43,10 +54,16 @@
 //! assert_eq!(verified.total_qubits(), 2);
 //! assert_eq!(verified.operations().len(), 3);
 //!
+//! let err = verified.collect_expanded(&verified.operations()[2], 1).unwrap_err();
+//! assert_eq!((err.required, err.limit), (2, 1));
 //! let measure_group = verified.collect_expanded(&verified.operations()[2], 16).unwrap();
 //! assert_eq!(measure_group.ops.len(), 2);
 //! assert!(matches!(measure_group.ops[0], ExpandedOp::Measure { .. }));
 //! ```
+//!
+//! [`ResolvedProgram::collect_expanded`] limits one broadcast at a time.
+//! For a barrier the limit counts flattened qubits. This step leaves user
+//! gate bodies intact. The limit does not bound memory used by angle copies.
 //!
 //! Building a circuit programmatically and emitting strict OpenQASM 2.0:
 //!
@@ -72,8 +89,13 @@
 #![warn(missing_docs)]
 
 pub mod ast;
-pub mod bigint;
+pub use qasmkit_common::bigint;
 pub mod builder;
+mod convert;
+pub use convert::{
+    ConversionLimitKind, FromIrError, FromIrOptions, FromIrOutput, PhaseLoss, StdlibRecognition,
+    ToIrError, ToIrOptions, UGateConvention, from_ir, to_ir,
+};
 pub mod diagnostic;
 pub mod emit;
 pub mod expand;
@@ -112,9 +134,7 @@ pub use stdlib::{
 };
 pub use token::{Comment, LexOutput, Token, TokenKind};
 
-use qasmkit_common::{
-    ChainIncludeResolver, IncludeResolver, NoopIncludeResolver, SourceId, SourceMap, Span,
-};
+use qasmkit_common::{IncludeResolver, NoopIncludeResolver, SourceId, SourceMap, Span};
 
 /// Returns `true` if `word` is an OpenQASM 2 reserved keyword or built-in word
 /// (for example, `"OPENQASM"`, `"qreg"`, `"U"`, `"CX"`, `"pi"`, `"exp"`).
@@ -284,10 +304,15 @@ pub fn expand(
         root_id,
         program,
         sources,
-        resolver,
+        expand::Resolver {
+            user: resolver,
+            variant: Qelib1::None,
+            precedence: Qelib1Precedence::UserFirst,
+        },
         parse_options,
         expand_options,
     )
+    .0
 }
 
 /// Runs semantic analysis on an already-expanded (or include-free) program.
@@ -308,7 +333,12 @@ pub fn analyze_program(
     statements: &[Stmt],
     options: &SemanticOptions,
 ) -> AnalyzeOutput {
-    semantic::analyze_program(version, statements, options)
+    semantic::analyze_program(
+        version,
+        statements,
+        options,
+        &expand::EmbeddedSources::default(),
+    )
 }
 
 /// Parses, expands (with embedded [`Qelib1::Spec`] and no external resolver),
@@ -376,40 +406,24 @@ pub fn analyze_with_options(
     };
 
     let parsed = parse_in_source(root, source, &options.parse);
-    let expanded = match options.qelib1 {
-        Qelib1::None => expand(
-            source_name,
-            &parsed.program,
-            &mut sources,
-            resolver,
-            &options.parse,
-            &options.expand,
-        ),
-        variant => {
-            let builtin = Qelib1Resolver::new(variant);
-            let chain = match options.qelib1_precedence {
-                Qelib1Precedence::BuiltinFirst => {
-                    ChainIncludeResolver::new().with(builtin).with(resolver)
-                }
-                Qelib1Precedence::UserFirst => {
-                    ChainIncludeResolver::new().with(resolver).with(builtin)
-                }
-            };
-            expand(
-                source_name,
-                &parsed.program,
-                &mut sources,
-                &chain,
-                &options.parse,
-                &options.expand,
-            )
-        }
-    };
+    let (expanded, embedded) = expand::expand(
+        source_name,
+        &parsed.program,
+        &mut sources,
+        expand::Resolver {
+            user: resolver,
+            variant: options.qelib1,
+            precedence: options.qelib1_precedence,
+        },
+        &options.parse,
+        &options.expand,
+    );
 
-    let analyzed = analyze_program(
+    let analyzed = semantic::analyze_program(
         expanded.version.as_ref(),
         &expanded.statements,
         &options.semantic,
+        &embedded,
     );
     let (program_result, sem_diags) = analyzed.into_parts();
     let (resolved, semantic_complete) = match program_result {

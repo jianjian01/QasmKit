@@ -3,6 +3,7 @@
 //! This crate holds only version-agnostic building blocks shared by the
 //! OpenQASM 2 and OpenQASM 3 frontends:
 //!
+//! - [`bigint`]: canonical arbitrary-width unsigned integers ([`UnsignedInt`]).
 //! - [`span`]: compact file identifiers ([`SourceId`]), UTF-8 byte spans
 //!   ([`Span`]), human-facing 1-based positions ([`LineCol`]), and LSP-ready
 //!   0-based UTF-16 positions ([`Utf16Position`]).
@@ -40,12 +41,14 @@
 
 #![warn(missing_docs)]
 
+pub mod bigint;
 pub mod diagnostic;
 pub mod include;
 pub mod source;
 pub mod span;
 pub mod version;
 
+pub use bigint::{ParseUnsignedIntError, UnsignedInt};
 pub use diagnostic::{
     Diagnostic, DiagnosticPolicy, Label, LabelStyle, RenderOptions, Severity, render_diagnostics,
     render_diagnostics_with, write_diagnostics_with,

@@ -1637,3 +1637,25 @@ measure q -> c;
         other => panic!("expected UGate, got {other:?}"),
     }
 }
+
+#[test]
+fn malformed_gate_if_never_releases_its_guarded_operation() {
+    for prefix in ["if", "if (", "if (c == 0", "if (c == 0) if"] {
+        for op in ["U(0,0,0) a", "CX a,b", "barrier a,b", "x a"] {
+            let src = format!("gate g a,b {{ {prefix}\n{op}; h a; }}");
+            let out = parse(&src);
+            assert_eq!(codes(&out.diagnostics), [Q2P011], "{src}");
+            assert_eq!(
+                out.diagnostics[0].primary_span().unwrap().start as usize,
+                src.find("if").unwrap()
+            );
+            let Stmt::Gate(gate) = &out.program.statements[0] else {
+                panic!("{src}")
+            };
+            assert!(
+                matches!(gate.body.as_slice(), [GateOp::Error(span), GateOp::GateCall(_)] if span.end as usize == src.find(';').unwrap()+1),
+                "{src}"
+            );
+        }
+    }
+}

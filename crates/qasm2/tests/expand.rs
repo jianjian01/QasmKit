@@ -164,7 +164,7 @@ fn same_basename_in_distinct_directories_is_not_a_cycle() {
 fn direct_indirect_and_alias_cycles_report_q2i002() {
     // Direct root self-include.
     let mut root_loop = MemoryIncludeResolver::new();
-    root_loop.insert("main.qasm", "include \"main.qasm\";\n");
+    root_loop.insert("main.qasm", "include \"main.qasm\";\nqreg after[1];\n");
     let (_, _, _, out) = expand_root(
         "main.qasm",
         "include \"main.qasm\";\nqreg after[1];\n",
@@ -198,7 +198,7 @@ fn direct_indirect_and_alias_cycles_report_q2i002() {
     );
     alias_loop.insert_resolved(
         "alias_a.inc",
-        ResolvedInclude::new("uri:a", "alias_a.inc", "include \"b.inc\";\n"),
+        ResolvedInclude::new("uri:a", "alias_a.inc", "include \"b.inc\";\nqreg a[1];\n"),
     );
     let (sources, _, _, out) = expand_root(
         "main.qasm",
@@ -361,7 +361,11 @@ fn repeated_include_dedup_comment_once_and_cache_notes_stay_isolated() {
     );
     resolver.insert_resolved(
         "second.inc",
-        ResolvedInclude::new("shared:id", "other_name.inc", "qreg ignored[1];\n"),
+        ResolvedInclude::new(
+            "shared:id",
+            "other_name.inc",
+            "// shared comment\nOPENQASM 2.0;\nqreg s[1];\n",
+        ),
     );
 
     let root_src = "include \"first.inc\";\ninclude \"second.inc\";\n";
@@ -932,4 +936,305 @@ fn file_limit_fast_fail_vs_dedup_on_self_cycle_and_source_map_retry() {
     assert_eq!(qreg_names(&dedup_out.statements), ["q", "after"]);
     assert_eq!(dedup_out.diagnostics.len(), 1);
     assert_eq!(dedup_out.diagnostics[0].code.as_deref(), Some(diag::Q2I002));
+}
+
+#[test]
+fn provenance_belongs_only_to_internal_library_declarations() {
+    use qasmkit_qasm2::{
+        CustomGateSig, Qelib1Resolver, SemanticOptions, analyze_program, qelib1_source,
+    };
+    let src = r#"include "wrapper.inc"; gate local a { h a; }"#;
+    let mut user = MemoryIncludeResolver::new();
+    user.insert(
+        "wrapper.inc",
+        r#"include "qelib1.inc"; gate wrapper a { h a; }"#,
+    );
+    for variant in [Qelib1::Spec, Qelib1::QiskitLegacy] {
+        let opts = AnalyzeOptions::relaxed()
+            .with_qelib1(variant)
+            .with_qelib1_precedence(Qelib1Precedence::UserFirst)
+            .with_semantic(
+                SemanticOptions::relaxed()
+                    .with_custom_gates(vec![CustomGateSig::new("injected", 0, 1)]),
+            );
+        let out = analyze_with_options("main", src, &user, &opts);
+        let prog = out.verified().unwrap().as_resolved();
+        assert_eq!(
+            prog.gate_by_name("h").unwrap().embedded_qelib1(),
+            Some(variant)
+        );
+        for name in ["local", "wrapper", "injected"] {
+            assert_eq!(prog.gate_by_name(name).unwrap().embedded_qelib1(), None);
+        }
+        let parsed = parse_in_source(
+            out.include_edges()[1].to,
+            qelib1_source(variant).unwrap(),
+            &opts.parse,
+        );
+        let public = analyze_program(None, &parsed.program.statements, &opts.semantic);
+        assert!(
+            public
+                .verified()
+                .unwrap()
+                .as_resolved()
+                .gates()
+                .iter()
+                .all(|g| g.embedded_qelib1().is_none())
+        );
+        for configured in [variant, Qelib1::None] {
+            let wrapped = CountingResolver::new(Qelib1Resolver::new(variant));
+            let external = analyze_with_options(
+                "main",
+                r#"include "qelib1.inc";"#,
+                &wrapped,
+                &opts.clone().with_qelib1(configured),
+            );
+            assert!(
+                external
+                    .verified()
+                    .unwrap()
+                    .as_resolved()
+                    .gates()
+                    .iter()
+                    .all(|g| g.embedded_qelib1().is_none())
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_identity_conflicts_precede_cache_reuse_and_deduplication() {
+    use qasmkit_qasm2::{QELIB1_SPEC_ID, qelib1_source};
+    let mut user = MemoryIncludeResolver::new();
+    user.insert_resolved(
+        "copy",
+        ResolvedInclude::new(
+            QELIB1_SPEC_ID,
+            "qelib1.inc",
+            qelib1_source(Qelib1::Spec).unwrap(),
+        ),
+    );
+    user.insert_resolved(
+        "changed",
+        ResolvedInclude::new(QELIB1_SPEC_ID, "qelib1.inc", ""),
+    );
+    for dedup in [false, true] {
+        for (first, second) in [
+            ("copy", "qelib1.inc"),
+            ("qelib1.inc", "copy"),
+            ("copy", "changed"),
+        ] {
+            let src = format!(r#"include "{first}"; include "{second}";"#);
+            let opts = AnalyzeOptions::relaxed()
+                .with_expand(ExpandOptions::default().with_deduplicate_includes(dedup));
+            let out = analyze_with_options("main", &src, &user, &opts);
+            assert!(out.verified().is_none());
+            assert_eq!(out.include_edges().len(), 1);
+            assert_eq!(out.diagnostics().len(), 1);
+            let d = &out.diagnostics()[0];
+            assert_eq!(d.code.as_deref(), Some(diag::Q2I005));
+            assert_eq!(
+                d.primary_span().unwrap().start as usize,
+                src.rfind(second).unwrap() - 1
+            );
+            assert_eq!(
+                out.partial_program()
+                    .gate_by_name("h")
+                    .unwrap()
+                    .embedded_qelib1(),
+                (first == "qelib1.inc").then_some(Qelib1::Spec)
+            );
+        }
+    }
+}
+
+#[test]
+fn directive_budget_counts_failed_and_deduplicated_attempts_before_resolution() {
+    let src = r#"include "a"; include "missing"; include "a"; include "last";"#;
+    for (limit, edges) in [(0, 0), (1, 1), (2, 1), (3, 2)] {
+        let mut mem = MemoryIncludeResolver::new();
+        mem.insert("a", "");
+        let resolver = CountingResolver::new(mem);
+        let (_, _, _, out) = expand_root(
+            "main",
+            src,
+            &resolver,
+            &ParseOptions::relaxed(),
+            &ExpandOptions::default()
+                .with_max_include_directives(limit)
+                .with_deduplicate_includes(true)
+                .with_max_included_files(1),
+        );
+        assert_eq!(resolver.calls(), limit);
+        assert_eq!(out.include_edges.len(), edges);
+        let d = out.diagnostics.last().unwrap();
+        assert_eq!(d.code.as_deref(), Some(diag::Q2I004));
+        assert_eq!(
+            d.primary_span().unwrap().start as usize,
+            src.match_indices('"').nth(limit * 2).unwrap().0
+        );
+    }
+}
+
+#[test]
+fn resolved_bytes_charge_repeats_before_comparison_and_edge_recording() {
+    let mut mem = MemoryIncludeResolver::new();
+    let body = "//π";
+    mem.insert_resolved("a", ResolvedInclude::new("same", "a", body));
+    mem.insert_resolved("b", ResolvedInclude::new("same", "b", "//β"));
+    for dedup in [false, true] {
+        for (path, limit, edges, code) in [
+            ("a", 0, 0, Some(diag::Q2I004)),
+            ("a", 2 * body.len() - 1, 1, Some(diag::Q2I004)),
+            ("a", 2 * body.len(), 2, None),
+            ("b", 2 * body.len() - 1, 1, Some(diag::Q2I004)),
+            ("b", 2 * body.len(), 1, Some(diag::Q2I005)),
+        ] {
+            let src = format!(r#"include "a"; include "{path}";"#);
+            let (_, _, _, out) = expand_root(
+                "main",
+                &src,
+                &mem,
+                &ParseOptions::relaxed(),
+                &ExpandOptions::default()
+                    .with_max_resolved_bytes(limit)
+                    .with_deduplicate_includes(dedup),
+            );
+            assert_eq!(out.include_edges.len(), edges);
+            assert_eq!(
+                out.diagnostics.first().and_then(|d| d.code.as_deref()),
+                code
+            );
+            if let Some(d) = out.diagnostics.first() {
+                assert_eq!(
+                    d.primary_span().unwrap().start as usize,
+                    if limit == 0 { 8 } else { 21 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn expansion_diagnostics_share_one_budget_and_never_hide_failure() {
+    let mut mem = MemoryIncludeResolver::new();
+    mem.insert("bad", "@ @ @");
+    for limit in [0, 1, 2] {
+        let opts = AnalyzeOptions::relaxed()
+            .with_expand(ExpandOptions::default().with_max_diagnostics(limit));
+        let out = analyze_with_options(
+            "main",
+            r#"include "bad"; include "missing"; include "other";"#,
+            &mem,
+            &opts,
+        );
+        assert!(out.verified().is_none());
+        assert_eq!(out.diagnostics().len(), limit.max(1));
+        assert!(
+            out.diagnostics()[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("included from main"))
+        );
+    }
+}
+
+#[test]
+fn repeated_failing_and_deduplicated_includes_and_cyclic_conflicts_are_bounded() {
+    // 100 repeated includes of a 4 KiB file (dedup on) and 100 failing includes (dedup off)
+    // must both be capped by the directive, byte, and diagnostic budgets.
+    let mut mem = MemoryIncludeResolver::new();
+    mem.insert("pad.inc", " ".repeat(4096));
+    let src_ok = "include \"pad.inc\";\n".repeat(100);
+    let counting = CountingResolver::new(mem);
+    let (_, _, _, dedup_out) = expand_root(
+        "main.qasm",
+        &src_ok,
+        &counting,
+        &ParseOptions::relaxed(),
+        &ExpandOptions::default()
+            .with_max_depth(1)
+            .with_max_included_files(1)
+            .with_max_expanded_statements(1)
+            .with_deduplicate_includes(true)
+            .with_max_include_directives(5)
+            .with_max_resolved_bytes(4096 * 3),
+    );
+    assert_eq!(counting.calls(), 4);
+    assert_eq!(dedup_out.include_edges.len(), 3);
+    assert_eq!(dedup_out.diagnostics.len(), 1);
+    assert_eq!(dedup_out.diagnostics[0].code.as_deref(), Some(diag::Q2I004));
+
+    let src_fail = "include \"missing.inc\";\n".repeat(100);
+    let empty = CountingResolver::new(MemoryIncludeResolver::new());
+    let (_, _, _, fail_out) = expand_root(
+        "main.qasm",
+        &src_fail,
+        &empty,
+        &ParseOptions::relaxed(),
+        &ExpandOptions::default()
+            .with_deduplicate_includes(false)
+            .with_max_include_directives(10)
+            .with_max_diagnostics(3),
+    );
+    assert_eq!(empty.calls(), 10);
+    assert!(fail_out.include_edges.is_empty());
+    assert_eq!(fail_out.diagnostics.len(), 3);
+    assert!(
+        fail_out
+            .diagnostics
+            .iter()
+            .all(|d| d.code.as_deref() == Some(diag::Q2I001))
+    );
+
+    // Repeated embedded `qelib1.inc` includes also charge byte and directive budgets
+    // and preserve Q2I005 detection when a user resolver conflicts with the same id.
+    let qelib_src = "include \"qelib1.inc\";\n".repeat(10);
+    let qelib_len = qasmkit_qasm2::qelib1_source(Qelib1::Spec).unwrap().len();
+    let out_embedded = analyze_with_options(
+        "main.qasm",
+        &qelib_src,
+        &MemoryIncludeResolver::new(),
+        &AnalyzeOptions::relaxed().with_expand(
+            ExpandOptions::default()
+                .with_deduplicate_includes(true)
+                .with_max_included_files(1)
+                .with_max_resolved_bytes(qelib_len * 2),
+        ),
+    );
+    assert!(out_embedded.verified().is_none());
+    assert_eq!(out_embedded.include_edges().len(), 2);
+    assert_eq!(
+        out_embedded.diagnostics()[0].code.as_deref(),
+        Some(diag::Q2I004)
+    );
+}
+
+#[test]
+fn active_identity_conflict_precedes_cycle_detection() {
+    let mut user = MemoryIncludeResolver::new();
+    let first = r#"include "second"; qreg q[1];"#;
+    user.insert_resolved("first", ResolvedInclude::new("same", "first", first));
+    user.insert_resolved("second", ResolvedInclude::new("same", "second", ""));
+    let root = analyze_with_options("same", first, &user, &AnalyzeOptions::relaxed());
+    assert_eq!(root.diagnostics()[0].code.as_deref(), Some(diag::Q2I005));
+    for dedup in [false, true] {
+        let opts = AnalyzeOptions::relaxed()
+            .with_expand(ExpandOptions::default().with_deduplicate_includes(dedup));
+        let out = analyze_with_options("main", r#"include "first";"#, &user, &opts);
+        assert_eq!(out.include_edges().len(), 1);
+        assert_eq!(out.diagnostics().len(), 1);
+        let d = &out.diagnostics()[0];
+        assert_eq!(d.code.as_deref(), Some(diag::Q2I005));
+        assert_eq!(d.primary_span().unwrap().start, 8);
+        assert_eq!(out.partial_program().total_qubits(), 1);
+    }
+}
+
+#[test]
+fn include_budget_defaults() {
+    let opts = ExpandOptions::default();
+    assert_eq!(opts.max_include_directives, 4096);
+    assert_eq!(opts.max_resolved_bytes, 64 * 1024 * 1024);
+    assert_eq!(opts.max_diagnostics, 1024);
 }

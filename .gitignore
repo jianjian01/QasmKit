@@ -26,3 +26,5 @@ rustc-ice-*.txt
 
 # Local internal development notes and design drafts
 /dev-docs/
+
+.codex/

@@ -1468,10 +1468,12 @@ fn custom_builtin_reject_uses_earliest_span_and_opaque_avoids_registers() {
     );
 
     // EmitOpaque placeholders avoid declared qreg and creg names as well as gate names.
-    let src3 = "OPENQASM 2.0;\nqreg p0[2];\ncreg q0[2];\next(0) p0[0], p0[1];\n";
-    let opts3 = AnalyzeOptions::strict().with_semantic(
-        SemanticOptions::strict().with_custom_gates(vec![CustomGateSig::new("ext", 1, 2)]),
-    );
+    let src3 = "OPENQASM 2.0;\nqreg p0[2];\ncreg q0[2];\next(0) p0[0], p0[1];\nother(0,1) p0[0];\n";
+    let opts3 =
+        AnalyzeOptions::strict().with_semantic(SemanticOptions::strict().with_custom_gates(vec![
+            CustomGateSig::new("ext", 1, 2),
+            CustomGateSig::new("other", 2, 1),
+        ]));
     let v3 = analyze_with_options("m.qasm", src3, &NoopIncludeResolver, &opts3)
         .into_verified()
         .unwrap();
@@ -1480,6 +1482,7 @@ fn custom_builtin_reject_uses_earliest_span_and_opaque_avoids_registers() {
         &EmitOptions::new().with_custom_builtins(CustomBuiltinEmit::EmitOpaque),
     )
     .unwrap();
+    assert!(emitted.contains("opaque other(p1, p2) q1;"));
     assert!(
         emitted.contains("opaque ext(p1) q1, q2;"),
         "expected placeholders to avoid qreg/creg names:\n{emitted}"

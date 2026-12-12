@@ -227,6 +227,7 @@ pub struct GateSymbol {
     num_qubits: usize,
     kind: GateKind,
     span: Span,
+    embedded_qelib1: Option<crate::Qelib1>,
 }
 
 impl GateSymbol {
@@ -237,6 +238,7 @@ impl GateSymbol {
         num_qubits: usize,
         kind: GateKind,
         span: Span,
+        embedded_qelib1: Option<crate::Qelib1>,
     ) -> Self {
         Self {
             id,
@@ -245,7 +247,14 @@ impl GateSymbol {
             num_qubits,
             kind,
             span,
+            embedded_qelib1,
         }
+    }
+
+    /// Returns the embedded library that declared this gate during one-shot analysis.
+    /// User resolvers and caller-supplied ASTs always yield `None`.
+    pub const fn embedded_qelib1(&self) -> Option<crate::Qelib1> {
+        self.embedded_qelib1
     }
 
     /// Returns the handle assigned to this gate.
@@ -927,13 +936,35 @@ impl Error for BroadcastLimitExceeded {}
 /// For [`ResolvedOp::Barrier`], calling [`Iterator::next`] eagerly flattens all
 /// targeted qubits into a single `Vec<Qubit>` (which can panic or abort on
 /// capacity overflow for extreme register widths such as `usize::MAX`). Callers
-/// handling untrusted register widths must use [`ResolvedProgram::collect_expanded`].
+/// handling untrusted register widths must use [`ExpandedOpIter::try_next`] or [`ResolvedProgram::collect_expanded`].
 #[derive(Clone, Debug)]
 pub struct ExpandedOpIter<'a> {
     program: &'a ResolvedProgram,
     op: &'a ResolvedOp,
     index: usize,
     len: usize,
+}
+
+impl ExpandedOpIter<'_> {
+    /// Returns the next operation, limiting the number of qubits materialized for
+    /// a barrier. Other operations advance one broadcast lane without this limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BroadcastLimitExceeded`] without advancing if the barrier exceeds
+    /// `max_barrier_qubits`, its width overflows, or its qubit vector cannot be reserved.
+    /// Use [`ResolvedProgram::iter_barrier_qubits`] to stream individual qubits.
+    pub fn try_next(
+        &mut self,
+        max_barrier_qubits: usize,
+    ) -> Result<Option<ExpandedOp>, BroadcastLimitExceeded> {
+        if self.index < self.len && matches!(self.op, ResolvedOp::Barrier { .. }) {
+            let mut group = self.program.collect_expanded(self.op, max_barrier_qubits)?;
+            self.index += 1;
+            return Ok(group.ops.pop());
+        }
+        Ok(self.next())
+    }
 }
 
 impl Iterator for ExpandedOpIter<'_> {
@@ -1317,7 +1348,7 @@ impl ResolvedProgram {
     /// Expects `op` to follow the semantic invariant of non-nested `ResolvedOp::If`.
     /// For [`ResolvedOp::Barrier`], calling [`Iterator::next`] eagerly allocates a
     /// `Vec<Qubit>` for all targeted qubits; callers handling untrusted register widths
-    /// must use [`ResolvedProgram::collect_expanded`] instead.
+    /// must use [`ExpandedOpIter::try_next`] or [`ResolvedProgram::collect_expanded`] instead.
     pub fn iter_expanded<'a>(&'a self, op: &'a ResolvedOp) -> ExpandedGroup<'a> {
         let (condition, inner) = unwrap_condition(op);
         let len = self.broadcast_len(inner);

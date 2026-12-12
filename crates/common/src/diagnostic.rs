@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::source::{SourceFile, SourceMap};
-use crate::span::{SourceId, Span};
+use crate::span::{LineCol, SourceId, Span};
 
 /// Severity of a diagnostic.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +148,8 @@ impl RenderOptions {
     const MIN_MAX_LINE_CHARS: usize = 20;
 
     /// Minimal plain-text preset matching [`Diagnostic::render`] (the default).
+    /// This repeats full source lines for each label. For untrusted input,
+    /// set [`Self::with_max_line_chars`] or use [`Self::rich`].
     pub const fn plain() -> Self {
         Self {
             color: false,
@@ -284,11 +286,12 @@ pub fn write_diagnostics_with(
     sources: &SourceMap,
     options: &RenderOptions,
 ) -> fmt::Result {
+    let mut lines = LineCache::default();
     for (idx, diag) in diagnostics.iter().enumerate() {
         if idx > 0 {
             out.write_char('\n')?;
         }
-        diag.write_rendered(out, sources, options)?;
+        diag.write_cached(out, sources, options, &mut lines)?;
     }
 
     if options.summary && !diagnostics.is_empty() {
@@ -478,6 +481,16 @@ impl Diagnostic {
         sources: &SourceMap,
         options: &RenderOptions,
     ) -> fmt::Result {
+        self.write_cached(out, sources, options, &mut LineCache::default())
+    }
+
+    fn write_cached<'a>(
+        &self,
+        out: &mut impl fmt::Write,
+        sources: &'a SourceMap,
+        options: &RenderOptions,
+        lines: &mut LineCache<'a>,
+    ) -> fmt::Result {
         let palette = Palette::new(options.color);
         let sev_style = palette.severity(self.severity);
 
@@ -507,22 +520,23 @@ impl Diagnostic {
 
         let resolved: Vec<(&Label, Option<ResolvedLabel<'_>>)> = labels
             .into_iter()
-            .map(|l| (l, ResolvedLabel::resolve(sources, l, options)))
+            .map(|l| (l, ResolvedLabel::resolve(sources, l, options, lines)))
             .collect();
 
         if options.group_labels {
-            self.write_grouped_labels(out, &resolved, options, palette)
+            self.write_grouped_labels(out, &resolved, options, palette, lines)
         } else {
-            self.write_ungrouped_labels(out, &resolved, options, palette)
+            self.write_ungrouped_labels(out, &resolved, options, palette, lines)
         }
     }
 
-    fn write_ungrouped_labels(
+    fn write_ungrouped_labels<'src>(
         &self,
         out: &mut impl fmt::Write,
-        resolved: &[(&Label, Option<ResolvedLabel<'_>>)],
+        resolved: &[(&Label, Option<ResolvedLabel<'src>>)],
         options: &RenderOptions,
         palette: Palette,
+        lines: &mut LineCache<'src>,
     ) -> fmt::Result {
         let max_line = resolved
             .iter()
@@ -571,7 +585,7 @@ impl Diagnostic {
                 {
                     write_gutter_ellipsis(out, &pad, palette)?;
                 }
-                let raw_text = rl.file.line_text(seg.line_idx).unwrap_or("");
+                let line = lines.get(rl.file, seg.line_idx, options);
                 let line_num = (seg.line_idx + 1) as u32;
                 let msg = if seg.attach_message {
                     non_empty_message(label)
@@ -580,7 +594,7 @@ impl Diagnostic {
                 };
                 write_single_annotated_line(
                     out,
-                    raw_text,
+                    line,
                     line_num,
                     gutter,
                     &pad,
@@ -605,23 +619,24 @@ impl Diagnostic {
         write_notes(out, &pad, wrote_snippet, &self.notes, palette)
     }
 
-    fn write_grouped_labels(
+    fn write_grouped_labels<'src>(
         &self,
         out: &mut impl fmt::Write,
-        resolved: &[(&Label, Option<ResolvedLabel<'_>>)],
+        resolved: &[(&Label, Option<ResolvedLabel<'src>>)],
         options: &RenderOptions,
         palette: Palette,
+        lines: &mut LineCache<'src>,
     ) -> fmt::Result {
-        struct FileGroup<'a> {
+        struct FileGroup<'a, 'label> {
             file: &'a SourceFile,
             header_line: u32,
             header_col: u32,
             // Map from 0-based line index to annotations on that line (empty Vec = context line).
-            lines: BTreeMap<usize, Vec<LineAnnotation<'a>>>,
+            lines: BTreeMap<usize, Vec<LineAnnotation<'label>>>,
         }
 
         let mut group_index: HashMap<SourceId, usize> = HashMap::new();
-        let mut groups: Vec<FileGroup<'_>> = Vec::new();
+        let mut groups: Vec<FileGroup<'_, '_>> = Vec::new();
         let mut unresolved: Vec<&Label> = Vec::new();
 
         for (label, item) in resolved {
@@ -709,11 +724,11 @@ impl Diagnostic {
                 } else {
                     // Primary annotations first, then ascending column.
                     anns.sort_by_key(|a| (a.style != LabelStyle::Primary, a.start_col));
-                    let raw_text = group.file.line_text(line_idx).unwrap_or("");
+                    let line = lines.get(group.file, line_idx, options);
                     let line_num = (line_idx + 1) as u32;
                     write_multi_annotated_line(
                         out,
-                        raw_text,
+                        line,
                         line_num,
                         gutter,
                         &pad,
@@ -910,7 +925,17 @@ fn write_context_line(
 ) -> fmt::Result {
     let raw = file.line_text(line_idx).unwrap_or("");
     let line_num = (line_idx + 1) as u32;
-    let rendered = sanitize_chars(raw, options.effective_tab_width());
+    let mut rendered = Vec::new();
+    for c in raw.chars() {
+        let column = rendered.len();
+        push_sanitized_char(&mut rendered, c, options.effective_tab_width(), column);
+        if options
+            .effective_max_line_chars()
+            .is_some_and(|limit| rendered.len() > limit)
+        {
+            break;
+        }
+    }
     write_gutter_line_prefix(out, line_num, gutter, palette)?;
     if let Some(max_chars) = options.effective_max_line_chars()
         && rendered.len() > max_chars
@@ -939,7 +964,7 @@ struct LineAnnotation<'a> {
 #[allow(clippy::too_many_arguments)]
 fn write_single_annotated_line(
     out: &mut impl fmt::Write,
-    raw_text: &str,
+    line: &LineIndex<'_>,
     line_num: u32,
     gutter: usize,
     pad: &str,
@@ -959,7 +984,7 @@ fn write_single_annotated_line(
     };
     write_multi_annotated_line(
         out,
-        raw_text,
+        line,
         line_num,
         gutter,
         pad,
@@ -973,7 +998,7 @@ fn write_single_annotated_line(
 #[allow(clippy::too_many_arguments)]
 fn write_multi_annotated_line(
     out: &mut impl fmt::Write,
-    raw_text: &str,
+    line: &LineIndex<'_>,
     line_num: u32,
     gutter: usize,
     pad: &str,
@@ -982,9 +1007,7 @@ fn write_multi_annotated_line(
     options: &RenderOptions,
     palette: Palette,
 ) -> fmt::Result {
-    let tab_width = options.effective_tab_width();
     let max_chars = options.effective_max_line_chars();
-    let line = SanitizedLine::new(raw_text, tab_width);
 
     let mapped: Vec<(usize, usize, LineAnnotation<'_>)> = annotations
         .iter()
@@ -995,48 +1018,34 @@ fn write_multi_annotated_line(
         .collect();
 
     if let Some(limit) = max_chars
-        && line.chars.len() > limit
+        && line.width > limit
     {
         // Try to fit all annotations on this line inside a single shared window.
         let min_start = mapped.iter().map(|(s, _, _)| *s).min().unwrap_or(0);
         let max_start = mapped.iter().map(|(s, _, _)| *s).max().unwrap_or(0);
-        let window = compute_window(line.chars.len(), min_start, limit);
+        let window = compute_window(line.width, min_start, limit);
         let all_fit = if window.right_ellipsis {
             max_start < window.end
         } else {
             max_start <= window.end
         };
         if all_fit {
-            write_windowed_source_line(out, &line.chars, line_num, gutter, window, palette)?;
+            let chars = line.window(window);
+            write_windowed_source_line(out, &chars, line_num, gutter, window, palette)?;
             for &(hl_start, hl_end, ann) in &mapped {
                 write_underline_row(
-                    out,
-                    &line.chars,
-                    pad,
-                    window,
-                    hl_start,
-                    hl_end,
-                    ann,
-                    severity,
-                    palette,
+                    out, &chars, pad, window, hl_start, hl_end, ann, severity, palette,
                 )?;
             }
             return Ok(());
         }
         // Far-apart annotations on a single very long line: give each its own focused window.
         for &(hl_start, hl_end, ann) in &mapped {
-            let w = compute_window(line.chars.len(), hl_start, limit);
-            write_windowed_source_line(out, &line.chars, line_num, gutter, w, palette)?;
+            let w = compute_window(line.width, hl_start, limit);
+            let chars = line.window(w);
+            write_windowed_source_line(out, &chars, line_num, gutter, w, palette)?;
             write_underline_row(
-                out,
-                &line.chars,
-                pad,
-                w,
-                hl_start,
-                hl_end,
-                ann,
-                severity,
-                palette,
+                out, &chars, pad, w, hl_start, hl_end, ann, severity, palette,
             )?;
         }
         return Ok(());
@@ -1044,15 +1053,16 @@ fn write_multi_annotated_line(
 
     let full_window = LineWindow {
         start: 0,
-        end: line.chars.len(),
+        end: line.width,
         left_ellipsis: false,
         right_ellipsis: false,
     };
-    write_windowed_source_line(out, &line.chars, line_num, gutter, full_window, palette)?;
+    let chars = line.window(full_window);
+    write_windowed_source_line(out, &chars, line_num, gutter, full_window, palette)?;
     for &(hl_start, hl_end, ann) in &mapped {
         write_underline_row(
             out,
-            &line.chars,
+            &chars,
             pad,
             full_window,
             hl_start,
@@ -1124,7 +1134,7 @@ fn write_windowed_source_line(
     if window.left_ellipsis {
         write_styled(out, palette.gutter, palette.reset, "...")?;
     }
-    for &c in &chars[window.start..window.end] {
+    for &c in chars {
         out.write_char(c)?;
     }
     if window.right_ellipsis {
@@ -1155,7 +1165,7 @@ fn write_underline_row(
         prefix.push_str("   ");
     }
     let vis_start = hl_start.clamp(window.start, window.end);
-    for &c in &chars[window.start..vis_start] {
+    for &c in &chars[..vis_start - window.start] {
         if c == '\t' {
             prefix.push('\t');
         } else {
@@ -1276,11 +1286,11 @@ fn write_sanitized_multiline_styled(
     Ok(())
 }
 
-fn push_sanitized_char(chars: &mut Vec<char>, c: char, tab_width: Option<usize>) {
+fn push_sanitized_char(chars: &mut Vec<char>, c: char, tab_width: Option<usize>, column: usize) {
     if c == '\t' {
         match tab_width {
             Some(w) => {
-                let spaces = w - (chars.len() % w);
+                let spaces = w - (column % w);
                 chars.extend(std::iter::repeat_n(' ', spaces));
             }
             None => chars.push('\t'),
@@ -1292,39 +1302,130 @@ fn push_sanitized_char(chars: &mut Vec<char>, c: char, tab_width: Option<usize>)
     }
 }
 
-fn sanitize_chars(raw: &str, tab_width: Option<usize>) -> Vec<char> {
-    let mut chars = Vec::with_capacity(raw.len());
-    for c in raw.chars() {
-        push_sanitized_char(&mut chars, c, tab_width);
+// A batch shares sparse indexes, never the expanded text of an entire line.
+// Each checkpoint covers at most STRIDE Unicode scalars, even with tabs.
+const STRIDE: usize = 64;
+#[derive(Default)]
+struct LineCache<'a>(HashMap<(SourceId, usize), LineIndex<'a>>);
+
+impl<'a> LineCache<'a> {
+    fn get(
+        &mut self,
+        file: &'a SourceFile,
+        line: usize,
+        options: &RenderOptions,
+    ) -> &LineIndex<'a> {
+        self.0.entry((file.id(), line)).or_insert_with(|| {
+            LineIndex::new(
+                file.line_text(line).unwrap_or(""),
+                options.effective_tab_width(),
+            )
+        })
     }
-    chars
+
+    fn position(
+        &mut self,
+        file: &'a SourceFile,
+        offset: u32,
+        options: &RenderOptions,
+    ) -> Option<LineCol> {
+        let (line, prefix) = file.line_prefix(offset)?;
+        let column = self.get(file, line, options).column(prefix.len());
+        Some(LineCol {
+            line: u32::try_from(line).ok()?.checked_add(1)?,
+            column: u32::try_from(column).ok()?.checked_add(1)?,
+        })
+    }
 }
 
-/// A sanitized source line together with a map from source Unicode scalar
-/// column `c` to rendered display column `col_to_vis[c]`.
-struct SanitizedLine {
-    chars: Vec<char>,
-    col_to_vis: Vec<usize>,
+struct LineIndex<'a> {
+    raw: &'a str,
+    tab_width: Option<usize>,
+    // (source byte, display column) at every STRIDE-th scalar
+    checkpoints: Vec<(usize, usize)>,
+    len: usize,
+    width: usize,
+    indent: usize,
 }
 
-impl SanitizedLine {
-    fn new(raw: &str, tab_width: Option<usize>) -> Self {
-        let mut chars = Vec::with_capacity(raw.len());
-        let mut col_to_vis = Vec::with_capacity(raw.len() + 1);
-        col_to_vis.push(0);
-        for c in raw.chars() {
-            push_sanitized_char(&mut chars, c, tab_width);
-            col_to_vis.push(chars.len());
+fn display_width(c: char, column: usize, tab_width: Option<usize>) -> usize {
+    if c == '\t' {
+        tab_width.map_or(1, |w| w - column % w)
+    } else if should_escape_inline(c) {
+        c.escape_default().count()
+    } else {
+        1
+    }
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(raw: &'a str, tab_width: Option<usize>) -> Self {
+        let mut checkpoints = vec![(0, 0)];
+        let mut len = 0;
+        let mut width = 0usize;
+        let mut indent = 0;
+        for (byte, c) in raw.char_indices() {
+            if len > 0 && len % STRIDE == 0 {
+                checkpoints.push((byte, width));
+            }
+            if indent == len && c.is_whitespace() {
+                indent += 1;
+            }
+            len += 1;
+            width = width.saturating_add(display_width(c, width, tab_width));
         }
-        Self { chars, col_to_vis }
+        Self {
+            raw,
+            tab_width,
+            checkpoints,
+            len,
+            width,
+            indent,
+        }
+    }
+
+    fn column(&self, byte: usize) -> usize {
+        let i = self.checkpoints.partition_point(|&(b, _)| b <= byte) - 1;
+        i * STRIDE + self.raw[self.checkpoints[i].0..byte].chars().count()
     }
 
     fn map_col(&self, col: usize) -> usize {
-        let src_len = self.col_to_vis.len() - 1;
-        if col <= src_len {
-            self.col_to_vis[col]
+        if col >= self.len {
+            return self.width.saturating_add(col - self.len);
+        }
+        let (byte, width) = self.checkpoints[col / STRIDE];
+        self.raw[byte..]
+            .chars()
+            .take(col % STRIDE)
+            .fold(width, |w, c| {
+                w.saturating_add(display_width(c, w, self.tab_width))
+            })
+    }
+
+    fn window(&self, window: LineWindow) -> Vec<char> {
+        let i = self
+            .checkpoints
+            .partition_point(|&(_, w)| w <= window.start)
+            - 1;
+        let (byte, width) = self.checkpoints[i];
+        let mut chars = Vec::new();
+        for c in self.raw[byte..].chars() {
+            let column = width.saturating_add(chars.len());
+            if column >= window.end {
+                break;
+            }
+            push_sanitized_char(&mut chars, c, self.tab_width, column);
+        }
+        chars.truncate(window.end - width);
+        chars.drain(..window.start - width);
+        chars
+    }
+
+    fn continuation(&self, end: usize) -> (usize, usize) {
+        if self.indent < end {
+            (self.indent, end - self.indent)
         } else {
-            self.chars.len().saturating_add(col - src_len)
+            (0, end)
         }
     }
 
@@ -1355,9 +1456,14 @@ struct ResolvedLabel<'a> {
 }
 
 impl<'a> ResolvedLabel<'a> {
-    fn resolve(sources: &'a SourceMap, label: &Label, options: &RenderOptions) -> Option<Self> {
+    fn resolve(
+        sources: &'a SourceMap,
+        label: &Label,
+        options: &RenderOptions,
+        lines: &mut LineCache<'a>,
+    ) -> Option<Self> {
         let file = sources.get(label.span.source)?;
-        let pos = file.line_col(label.span.start)?;
+        let pos = lines.position(file, label.span.start, options)?;
         let start_line_idx = pos.line.checked_sub(1)? as usize;
         let _ = file.line_text(start_line_idx)?;
         let start_col = pos.column.checked_sub(1)? as usize;
@@ -1365,10 +1471,12 @@ impl<'a> ResolvedLabel<'a> {
         if !options.multiline_spans {
             // Underline the part of the span on its first line, at least one column.
             // LF, CRLF, and bare CR all terminate lines, matching `SourceFile`.
-            let span_chars = file
-                .slice(label.span)
-                .and_then(|s| s.split(['\n', '\r']).next())
-                .map_or(0, |first| first.chars().count());
+            let line = lines.get(file, start_line_idx, options);
+            let start_byte = file.line_start(start_line_idx)?;
+            let span_chars = file.slice(label.span).map_or(0, |_| {
+                line.column(((label.span.end - start_byte) as usize).min(line.raw.len()))
+                    .saturating_sub(start_col)
+            });
             return Some(Self {
                 file,
                 start_line: pos.line,
@@ -1411,14 +1519,11 @@ impl<'a> ResolvedLabel<'a> {
             .span
             .start
             .checked_add(u32::try_from(trimmed.len()).ok()?)?;
-        let end_pos = file.line_col(end_byte)?;
+        let end_pos = lines.position(file, end_byte, options)?;
         let end_line_idx = end_pos.line.checked_sub(1)? as usize;
 
         if end_line_idx <= start_line_idx {
-            let span_chars = trimmed
-                .split(['\n', '\r'])
-                .next()
-                .map_or(0, |first| first.chars().count());
+            let span_chars = end_pos.column.saturating_sub(pos.column) as usize;
             return Some(Self {
                 file,
                 start_line: pos.line,
@@ -1452,8 +1557,8 @@ impl<'a> ResolvedLabel<'a> {
 
         let mut segments = Vec::with_capacity(line_indices.len());
         for line_idx in line_indices {
-            let text = file.line_text(line_idx).unwrap_or("");
-            let line_chars = text.chars().count();
+            let line = lines.get(file, line_idx, options);
+            let line_chars = line.len;
             if line_idx == start_line_idx {
                 segments.push(LabelSegment {
                     line_idx,
@@ -1462,7 +1567,7 @@ impl<'a> ResolvedLabel<'a> {
                     attach_message: false,
                 });
             } else if line_idx == end_line_idx {
-                let (seg_start, seg_len) = trim_leading_ws_range(text, end_col);
+                let (seg_start, seg_len) = line.continuation(end_col);
                 segments.push(LabelSegment {
                     line_idx,
                     start_col: seg_start,
@@ -1470,7 +1575,7 @@ impl<'a> ResolvedLabel<'a> {
                     attach_message: true,
                 });
             } else {
-                let (seg_start, seg_len) = trim_leading_ws_range(text, line_chars);
+                let (seg_start, seg_len) = line.continuation(line_chars);
                 segments.push(LabelSegment {
                     line_idx,
                     start_col: seg_start,
@@ -1516,24 +1621,30 @@ fn last_non_phantom_line(file: &SourceFile) -> usize {
     }
 }
 
-/// Computes `(start_col, span_chars)` covering `[0, end_col)` on a continuation
-/// line, skipping leading horizontal whitespace when non-whitespace appears
-/// before `end_col`.
-fn trim_leading_ws_range(line: &str, end_col: usize) -> (usize, usize) {
-    if end_col == 0 {
-        return (0, 0);
-    }
-    let first_non_ws = line.chars().take(end_col).position(|c| !c.is_whitespace());
-    match first_non_ws {
-        Some(start) => (start, end_col.saturating_sub(start)),
-        None => (0, end_col),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::span::SourceId;
+
+    #[test]
+    fn sparse_windows_match_full_sanitization_across_checkpoints() {
+        let raw = "量\t🙂\u{1b} a".repeat(80);
+        for tab_width in [None, Some(4), Some(64)] {
+            let line = LineIndex::new(&raw, tab_width);
+            let mut full = Vec::new();
+            for (col, (byte, c)) in raw.char_indices().enumerate() {
+                let width = full.len();
+                assert_eq!(line.column(byte), col);
+                assert_eq!(line.map_col(col), width);
+                push_sanitized_char(&mut full, c, tab_width, width);
+            }
+            assert_eq!(line.width, full.len());
+            for focus in (0..=full.len()).step_by(13) {
+                let w = compute_window(full.len(), focus, 120);
+                assert_eq!(line.window(w), full[w.start..w.end]);
+            }
+        }
+    }
 
     #[test]
     fn builders() {

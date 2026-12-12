@@ -1,5 +1,6 @@
 //! `include` directive expansion with canonical identity tracking and budgets.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -14,6 +15,87 @@ use crate::lexer;
 use crate::options::{ExpandOptions, ParseOptions};
 use crate::parser;
 use crate::token::Comment;
+use crate::{Qelib1, Qelib1Precedence};
+use qasmkit_common::ResolvedInclude;
+
+/// Only the internal resolver branch can mark a source as embedded.
+#[derive(Default)]
+pub(crate) struct EmbeddedSources(HashMap<SourceId, Qelib1>);
+
+impl EmbeddedSources {
+    pub(crate) fn get(&self, source: SourceId) -> Option<Qelib1> {
+        self.0.get(&source).copied()
+    }
+}
+
+pub(crate) struct Resolver<'a> {
+    pub user: &'a dyn IncludeResolver,
+    pub variant: Qelib1,
+    pub precedence: Qelib1Precedence,
+}
+
+struct ResolvedEntry {
+    id: Cow<'static, str>,
+    display_name: Cow<'static, str>,
+    content: Cow<'static, str>,
+}
+
+impl From<ResolvedInclude> for ResolvedEntry {
+    fn from(file: ResolvedInclude) -> Self {
+        Self {
+            id: Cow::Owned(file.id),
+            display_name: Cow::Owned(file.display_name),
+            content: Cow::Owned(file.content),
+        }
+    }
+}
+
+impl Resolver<'_> {
+    fn resolve(
+        &self,
+        path: &str,
+        requester: &str,
+    ) -> Result<(ResolvedEntry, Option<Qelib1>), IncludeError> {
+        let user = || {
+            self.user
+                .resolve(path, Some(requester))
+                .map(|file| (ResolvedEntry::from(file), None))
+        };
+        if self.variant == Qelib1::None {
+            return user();
+        }
+        let builtin = || {
+            if path == "qelib1.inc"
+                && let (Some(id), Some(src)) = (
+                    crate::qelib1_canonical_id(self.variant),
+                    crate::qelib1_source(self.variant),
+                )
+            {
+                return Ok((
+                    ResolvedEntry {
+                        id: Cow::Borrowed(id),
+                        display_name: Cow::Borrowed("qelib1.inc"),
+                        content: Cow::Borrowed(src),
+                    },
+                    Some(self.variant),
+                ));
+            }
+            Err(IncludeError::NotFound {
+                path: path.to_owned(),
+            })
+        };
+        match self.precedence {
+            Qelib1Precedence::BuiltinFirst => match builtin() {
+                Err(IncludeError::NotFound { .. }) => user(),
+                result => result,
+            },
+            Qelib1Precedence::UserFirst => match user() {
+                Err(IncludeError::NotFound { .. }) => builtin(),
+                result => result,
+            },
+        }
+    }
+}
 
 /// Directed inclusion recorded when expanding a `Stmt::Include`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +152,28 @@ impl ExpandOutput {
     }
 }
 
+struct ExpansionDiagnostics {
+    entries: Vec<Diagnostic>,
+    limit: usize,
+    has_error: bool,
+}
+
+impl ExpansionDiagnostics {
+    fn push(&mut self, mut d: Diagnostic, stack: &[Frame<'_>], sources: &SourceMap) {
+        let is_error = d.severity == Severity::Error;
+        if self.entries.len() >= self.limit {
+            if self.has_error || !is_error {
+                return;
+            }
+            // Keep the first error even if warnings filled the budget or the limit is zero.
+            self.entries.pop();
+        }
+        self.has_error |= is_error;
+        append_include_notes(&mut d, stack, sources);
+        self.entries.push(d);
+    }
+}
+
 struct CachedFile {
     source_id: SourceId,
     display_name: String,
@@ -109,10 +213,11 @@ pub(crate) fn expand(
     root_id: &str,
     program: &Program,
     sources: &mut SourceMap,
-    resolver: &dyn IncludeResolver,
+    resolver: Resolver<'_>,
     parse_options: &ParseOptions,
     expand_options: &ExpandOptions,
-) -> ExpandOutput {
+) -> (ExpandOutput, EmbeddedSources) {
+    let mut embedded = EmbeddedSources::default();
     let root_source = program.span.source;
     let root_display = if root_source.is_synthetic() {
         root_id.to_owned()
@@ -151,7 +256,13 @@ pub(crate) fn expand(
     let mut id_cache: HashMap<String, Rc<CachedFile>> = HashMap::new();
     let mut expanded_ids: HashSet<String> = HashSet::new();
     let mut comments_merged: HashSet<SourceId> = HashSet::new();
-    let mut diagnostics_merged: HashSet<SourceId> = HashSet::new();
+    let mut diagnostics = ExpansionDiagnostics {
+        entries: Vec::new(),
+        limit: expand_options.max_diagnostics,
+        has_error: false,
+    };
+    let mut directives_left = expand_options.max_include_directives;
+    let mut bytes_left = expand_options.max_resolved_bytes;
     let mut included_files: usize = 0;
     let mut expanded_weight: usize = 0;
 
@@ -189,7 +300,7 @@ pub(crate) fn expand(
                         expanded_weight = next;
                     }
                     _ => {
-                        let mut d = error(
+                        let d = error(
                             diag::Q2I004,
                             "expanded include statement weight exceeds limit",
                             stmt.span(),
@@ -198,8 +309,7 @@ pub(crate) fn expand(
                             "the limit is {} weight units across included files (statements, gate operations, operands, and expression nodes)",
                             expand_options.max_expanded_statements
                         ));
-                        append_include_notes(&mut d, &stack, sources);
-                        output.diagnostics.push(d);
+                        diagnostics.push(d, &stack, sources);
                         break;
                     }
                 }
@@ -208,9 +318,27 @@ pub(crate) fn expand(
             continue;
         };
 
+        if directives_left == 0 {
+            diagnostics.push(
+                error(
+                    diag::Q2I004,
+                    "include directive count exceeds limit",
+                    *path_span,
+                )
+                .with_note(format!(
+                    "the limit is {} directives",
+                    expand_options.max_include_directives
+                )),
+                &stack,
+                sources,
+            );
+            break;
+        }
+        directives_left -= 1;
+
         // Enforce nesting depth before invoking the resolver.
         if stack.len() > expand_options.max_depth {
-            let mut d = error(
+            let d = error(
                 diag::Q2I003,
                 "include nesting depth exceeds limit",
                 *path_span,
@@ -219,8 +347,7 @@ pub(crate) fn expand(
                 "maximum include depth is {}",
                 expand_options.max_depth
             ));
-            append_include_notes(&mut d, &stack, sources);
-            output.diagnostics.push(d);
+            diagnostics.push(d, &stack, sources);
             continue;
         }
 
@@ -231,7 +358,7 @@ pub(crate) fn expand(
                 && included_files >= expand_options.max_included_files)
         {
             push_file_limit_error(
-                &mut output.diagnostics,
+                &mut diagnostics,
                 *path_span,
                 expand_options.max_included_files,
                 &stack,
@@ -242,9 +369,8 @@ pub(crate) fn expand(
 
         // Reject empty or NUL-containing paths before invoking any custom resolver.
         if let Some(err) = validate_include_path(path) {
-            let mut d = error(diag::Q2I001, format_include_error(path, &err), *path_span);
-            append_include_notes(&mut d, &stack, sources);
-            output.diagnostics.push(d);
+            let d = error(diag::Q2I001, format_include_error(path, &err), *path_span);
+            diagnostics.push(d, &stack, sources);
             continue;
         }
 
@@ -255,18 +381,63 @@ pub(crate) fn expand(
         let caller_source = caller.source_id;
         let caller_display = caller.display_name.clone();
 
-        let resolved = match resolver.resolve(path, Some(caller_id.as_str())) {
+        let (resolved, origin) = match resolver.resolve(path, &caller_id) {
             Ok(resolved) => resolved,
             Err(err) => {
-                let mut d = error(diag::Q2I001, format_include_error(path, &err), *path_span);
-                append_include_notes(&mut d, &stack, sources);
-                output.diagnostics.push(d);
+                let d = error(diag::Q2I001, format_include_error(path, &err), *path_span);
+                diagnostics.push(d, &stack, sources);
                 continue;
             }
         };
 
+        // Charge every returned buffer before checking identity or comparing cached bytes.
+        let Some(remaining) = bytes_left.checked_sub(resolved.content.len()) else {
+            diagnostics.push(
+                error(
+                    diag::Q2I004,
+                    "resolved include content exceeds byte limit",
+                    *path_span,
+                )
+                .with_note(format!(
+                    "the limit is {} bytes",
+                    expand_options.max_resolved_bytes
+                )),
+                &stack,
+                sources,
+            );
+            break;
+        };
+        bytes_left = remaining;
+
+        // A canonical id must identify the same bytes and resolver branch even
+        // when the second directive would otherwise be silently deduplicated.
+        let existing_source = if !root_id.is_empty() && resolved.id == root_id {
+            Some(root_source)
+        } else {
+            id_cache
+                .get(resolved.id.as_ref())
+                .map(|file| file.source_id)
+        };
+        if let Some(existing) = existing_source
+            && (embedded.get(existing) != origin
+                || sources
+                    .get(existing)
+                    .is_some_and(|f| f.text() != resolved.content.as_ref()))
+        {
+            let d = error(
+                diag::Q2I005,
+                format!(
+                    "conflicting origin or content for include id `{}`",
+                    snippet(&resolved.id)
+                ),
+                *path_span,
+            );
+            diagnostics.push(d, &stack, sources);
+            continue;
+        }
+
         // Detect cycles exclusively via the canonical `resolved.id` in O(1).
-        if let Some(&cycle_start) = active_indices.get(&resolved.id) {
+        if let Some(&cycle_start) = active_indices.get(resolved.id.as_ref()) {
             let path_preview = snippet(path);
             let mut d = error_labeled(
                 diag::Q2I002,
@@ -294,20 +465,19 @@ pub(crate) fn expand(
                     snippet(&stack[0].id)
                 ));
             }
-            append_include_notes(&mut d, &stack, sources);
-            output.diagnostics.push(d);
+            diagnostics.push(d, &stack, sources);
             continue;
         }
 
         // Skip previously expanded logical files before charging the include budget,
         // while preserving the resolved edge for dependency graphs and IDE navigation.
-        if expand_options.deduplicate_includes && expanded_ids.contains(&resolved.id) {
-            if let Some(existing) = id_cache.get(&resolved.id) {
+        if expand_options.deduplicate_includes && expanded_ids.contains(resolved.id.as_ref()) {
+            if let Some(existing) = id_cache.get(resolved.id.as_ref()) {
                 output.include_edges.push(IncludeEdge {
                     from: caller_source,
                     to: existing.source_id,
                     raw_path: path.clone(),
-                    canonical_id: resolved.id,
+                    canonical_id: resolved.id.into_owned(),
                     span: *span,
                 });
             }
@@ -317,7 +487,7 @@ pub(crate) fn expand(
         // Enforce cumulative expanded file count for non-deduplicated includes.
         if included_files >= expand_options.max_included_files {
             push_file_limit_error(
-                &mut output.diagnostics,
+                &mut diagnostics,
                 *path_span,
                 expand_options.max_included_files,
                 &stack,
@@ -327,41 +497,57 @@ pub(crate) fn expand(
         }
 
         // Reuse or parse-and-cache the canonical source before counting the expansion.
-        let cached = if let Some(existing) = id_cache.get(&resolved.id) {
+        let cached = if let Some(existing) = id_cache.get(resolved.id.as_ref()) {
             Rc::clone(existing)
         } else {
-            let child_id = match sources.add_file(resolved.display_name.clone(), resolved.content) {
-                Ok(id) => id,
-                Err(err) => {
-                    let mut d = lexer::source_too_large_error(&err, *path_span);
-                    append_include_notes(&mut d, &stack, sources);
-                    output.diagnostics.push(d);
-                    continue;
-                }
-            };
+            let display_name = resolved.display_name.into_owned();
+            let child_id =
+                match sources.add_file(display_name.clone(), resolved.content.into_owned()) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let d = lexer::source_too_large_error(&err, *path_span);
+                        diagnostics.push(d, &stack, sources);
+                        continue;
+                    }
+                };
             let Some(file) = sources.get(child_id) else {
                 continue;
             };
-            let parsed = parser::parse_include(child_id, file.text(), parse_options);
+            // Reserve one slot for the first error even with a zero budget.
+            let remaining = diagnostics
+                .limit
+                .saturating_sub(diagnostics.entries.len())
+                .max(usize::from(!diagnostics.has_error));
+            let mut parsed =
+                parser::parse_include_with_limit(child_id, file.text(), parse_options, remaining);
+            for mut d in std::mem::take(&mut parsed.diagnostics) {
+                d.notes
+                    .push(format_include_note(&caller_display, *span, sources));
+                diagnostics.push(d, &stack, sources);
+            }
             let stmt_weights = parsed.statements.iter().map(stmt_weight).collect();
             let entry = Rc::new(CachedFile {
                 source_id: child_id,
-                display_name: resolved.display_name,
+                display_name,
                 parsed,
                 stmt_weights,
             });
-            id_cache.insert(resolved.id.clone(), Rc::clone(&entry));
+            if let Some(variant) = origin {
+                embedded.0.insert(child_id, variant);
+            }
+            id_cache.insert(resolved.id.clone().into_owned(), Rc::clone(&entry));
             entry
         };
+        let canonical_id = resolved.id.into_owned();
         included_files += 1;
-        expanded_ids.insert(resolved.id.clone());
+        expanded_ids.insert(canonical_id.clone());
 
-        // Record edge, and merge each canonical source's comments and lex/parse diagnostics once.
+        // Record edge, and merge each canonical source's comments once.
         output.include_edges.push(IncludeEdge {
             from: caller_source,
             to: cached.source_id,
             raw_path: path.clone(),
-            canonical_id: resolved.id.clone(),
+            canonical_id: canonical_id.clone(),
             span: *span,
         });
         if comments_merged.insert(cached.source_id) {
@@ -369,22 +555,11 @@ pub(crate) fn expand(
                 .comments
                 .extend(cached.parsed.comments.iter().cloned());
         }
-        if diagnostics_merged.insert(cached.source_id) && !cached.parsed.diagnostics.is_empty() {
-            let mut chain_notes = Vec::with_capacity(stack.len());
-            chain_notes.push(format_include_note(&caller_display, *span, sources));
-            collect_include_notes(&mut chain_notes, &stack, sources);
-            for child_diag in &cached.parsed.diagnostics {
-                let mut cloned = child_diag.clone();
-                cloned.notes.extend(chain_notes.iter().cloned());
-                output.diagnostics.push(cloned);
-            }
-        }
-
         // Push the included frame for depth-first traversal.
         let child_index = stack.len();
-        active_indices.insert(resolved.id.clone(), child_index);
+        active_indices.insert(canonical_id.clone(), child_index);
         stack.push(Frame {
-            id: resolved.id,
+            id: canonical_id,
             source_id: cached.source_id,
             display_name: cached.display_name.clone(),
             include_span: Some(*span),
@@ -394,7 +569,8 @@ pub(crate) fn expand(
         });
     }
 
-    output
+    output.diagnostics = diagnostics.entries;
+    (output, embedded)
 }
 
 fn stmt_weight(stmt: &Stmt) -> usize {
@@ -469,16 +645,15 @@ fn snippet(raw: &str) -> String {
 }
 
 fn push_file_limit_error(
-    diagnostics: &mut Vec<Diagnostic>,
+    diagnostics: &mut ExpansionDiagnostics,
     path_span: Span,
     limit: usize,
     stack: &[Frame<'_>],
     sources: &SourceMap,
 ) {
-    let mut d = error(diag::Q2I004, "included file count exceeds limit", path_span)
+    let d = error(diag::Q2I004, "included file count exceeds limit", path_span)
         .with_note(format!("the limit is {limit} included files"));
-    append_include_notes(&mut d, stack, sources);
-    diagnostics.push(d);
+    diagnostics.push(d, stack, sources);
 }
 
 fn format_include_error(raw_path: &str, err: &IncludeError) -> String {

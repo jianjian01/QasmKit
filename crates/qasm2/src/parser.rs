@@ -5,7 +5,7 @@
 //! progress. Angle expressions enforce both actual constructed tree depth and
 //! total node count limits so downstream recursive traversals stay bounded.
 
-use qasmkit_common::{Diagnostic, SourceId, Span, Version};
+use qasmkit_common::{SourceId, Span, Version};
 
 use crate::ast::{
     Argument, BinaryOp, CxGateOp, Expr, GateCallOp, GateDecl, GateOp, Ident, IfCondition,
@@ -53,14 +53,17 @@ pub(crate) fn parse_program(
         tokens: lexed.tokens,
         pos: 0,
         options,
-        diagnostics: lexed.diagnostics,
+        diagnostics: lexer::ParseDiagnostics {
+            entries: lexed.diagnostics,
+            limit: usize::MAX,
+        },
         last_expect_error_pos: None,
     };
     let program = parser.parse_main();
     ParseOutput {
         program,
         comments: lexed.comments,
-        diagnostics: parser.diagnostics,
+        diagnostics: parser.diagnostics.entries,
     }
 }
 
@@ -70,28 +73,32 @@ pub(crate) fn parse_include(
     source: &str,
     options: &ParseOptions,
 ) -> IncludeParseOutput {
-    if !lexer::source_len_fits(source.len()) {
-        let span = Span::new(source_id, 0, 0);
-        return IncludeParseOutput {
-            statements: Vec::new(),
-            comments: Vec::new(),
-            diagnostics: vec![lexer::too_large(source.len(), span)],
-        };
-    }
-    let lexed = lexer::lex(source_id, source, options);
+    parse_include_with_limit(source_id, source, options, usize::MAX)
+}
+
+pub(crate) fn parse_include_with_limit(
+    source_id: SourceId,
+    source: &str,
+    options: &ParseOptions,
+    limit: usize,
+) -> IncludeParseOutput {
+    let lexed = lexer::lex_with_limit(source_id, source, options, limit);
     let mut parser = Parser {
         src: source,
         tokens: lexed.tokens,
         pos: 0,
         options,
-        diagnostics: lexed.diagnostics,
+        diagnostics: lexer::ParseDiagnostics {
+            entries: lexed.diagnostics,
+            limit,
+        },
         last_expect_error_pos: None,
     };
     let statements = parser.parse_stmt_list(StmtContext::Include);
     IncludeParseOutput {
         statements,
         comments: lexed.comments,
-        diagnostics: parser.diagnostics,
+        diagnostics: parser.diagnostics.entries,
     }
 }
 
@@ -135,7 +142,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     options: &'a ParseOptions,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: lexer::ParseDiagnostics,
     last_expect_error_pos: Option<usize>,
 }
 
@@ -1912,17 +1919,8 @@ impl<'a> Parser<'a> {
     }
 
     fn sync_gate_after_disallowed_if(&mut self) {
-        let mut allow_leading_gate_kw;
-        loop {
-            allow_leading_gate_kw = self.at(TokenKind::LParen) && self.skip_balanced_parens();
-            if self.eat(TokenKind::KwIf).is_none() {
-                break;
-            }
-        }
-        if self.at(TokenKind::LBrace) {
-            self.skip_balanced_braces();
-            return;
-        }
+        // Even a missing or truncated condition can guard the next operation.
+        // Only a terminator or block boundary is a safe recovery point.
         while !self.at_eof() {
             if self.eat(TokenKind::Semi).is_some() {
                 break;
@@ -1934,11 +1932,6 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::RBrace) {
                 break;
             }
-            if !allow_leading_gate_kw && (self.at_gate_stmt_start() || self.at_newline_gate_call())
-            {
-                break;
-            }
-            allow_leading_gate_kw = false;
             self.advance();
         }
     }
@@ -2255,6 +2248,19 @@ fn unquote_string(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn include_limit_preserves_recovery_and_lex_then_parse_order() {
+        let source = "OPENQASM 2.0; @ @ OPENQASM 2.0; qreg q[1];";
+        let options = ParseOptions::strict();
+        let full = parse_include(SourceId::ROOT, source, &options);
+        assert!(full.diagnostics.len() >= 4);
+        for limit in 0..=full.diagnostics.len() {
+            let limited = parse_include_with_limit(SourceId::ROOT, source, &options, limit);
+            assert_eq!(limited.diagnostics, full.diagnostics[..limit]);
+            assert_eq!(limited.statements, full.statements);
+        }
+    }
 
     #[test]
     fn unquote_handles_closed_empty_and_unterminated() {

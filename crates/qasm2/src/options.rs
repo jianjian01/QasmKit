@@ -173,6 +173,15 @@ pub struct ExpandOptions {
     /// consuming this budget (except when the limit is `0`, which stops before
     /// querying the resolver).
     pub max_included_files: usize,
+    /// Maximum directives encountered, including failed and deduplicated attempts.
+    pub max_include_directives: usize,
+    /// Maximum cumulative content bytes returned by successful resolutions,
+    /// including repeated files, cycles and conflicting canonical identities.
+    pub max_resolved_bytes: usize,
+    /// Maximum diagnostics retained across expansion and parsing included files.
+    /// If warnings fill the budget, the first error replaces the last warning.
+    /// A zero limit still retains the first error on failure.
+    pub max_diagnostics: usize,
     /// Maximum cumulative AST weight copied from included files (root file statements
     /// are excluded). Each statement, gate body operation, parameter/qubit operand,
     /// and expression node counts as `1` unit.
@@ -187,6 +196,12 @@ impl ExpandOptions {
     pub const DEFAULT_MAX_DEPTH: usize = 64;
     /// Default maximum cumulative expanded `include` directives.
     pub const DEFAULT_MAX_INCLUDED_FILES: usize = 256;
+    /// Default for [`ExpandOptions::max_include_directives`].
+    pub const DEFAULT_MAX_INCLUDE_DIRECTIVES: usize = 4_096;
+    /// Default for [`ExpandOptions::max_resolved_bytes`].
+    pub const DEFAULT_MAX_RESOLVED_BYTES: usize = 64 * 1024 * 1024;
+    /// Default for [`ExpandOptions::max_diagnostics`].
+    pub const DEFAULT_MAX_DIAGNOSTICS: usize = 1_024;
     /// Default maximum cumulative expanded statements.
     pub const DEFAULT_MAX_EXPANDED_STATEMENTS: usize = 100_000;
 
@@ -195,6 +210,9 @@ impl ExpandOptions {
         Self {
             max_depth: Self::DEFAULT_MAX_DEPTH,
             max_included_files: Self::DEFAULT_MAX_INCLUDED_FILES,
+            max_include_directives: Self::DEFAULT_MAX_INCLUDE_DIRECTIVES,
+            max_resolved_bytes: Self::DEFAULT_MAX_RESOLVED_BYTES,
+            max_diagnostics: Self::DEFAULT_MAX_DIAGNOSTICS,
             max_expanded_statements: Self::DEFAULT_MAX_EXPANDED_STATEMENTS,
             deduplicate_includes: false,
         }
@@ -214,6 +232,24 @@ impl ExpandOptions {
     /// Sets [`ExpandOptions::max_included_files`].
     pub const fn with_max_included_files(mut self, value: usize) -> Self {
         self.max_included_files = value;
+        self
+    }
+
+    /// Sets [`ExpandOptions::max_include_directives`].
+    pub const fn with_max_include_directives(mut self, value: usize) -> Self {
+        self.max_include_directives = value;
+        self
+    }
+
+    /// Sets [`ExpandOptions::max_resolved_bytes`].
+    pub const fn with_max_resolved_bytes(mut self, value: usize) -> Self {
+        self.max_resolved_bytes = value;
+        self
+    }
+
+    /// Sets [`ExpandOptions::max_diagnostics`].
+    pub const fn with_max_diagnostics(mut self, value: usize) -> Self {
+        self.max_diagnostics = value;
         self
     }
 
@@ -275,6 +311,10 @@ pub struct SemanticOptions {
     pub duplicate_barrier_qubit: DiagnosticPolicy,
     /// Diagnostic policy for `if (c == n)` where `n >= 2^len(c)`.
     pub impossible_if_condition: DiagnosticPolicy,
+    /// Shared limit on decimal limb visits in exact condition width checks.
+    /// See [`qasmkit_common::UnsignedInt::exceeds_bit_width_with_budget`].
+    /// Exhaustion is an error (`Q2S021`). `None` disables this protection.
+    pub max_condition_bit_work: Option<usize>,
     /// Diagnostic policy for top-level angle expressions that evaluate to `NaN` or `±inf`.
     pub non_finite_expr: DiagnosticPolicy,
     /// Pre-declared built-in gate signatures injected into the global namespace.
@@ -282,6 +322,15 @@ pub struct SemanticOptions {
 }
 
 impl SemanticOptions {
+    /// Default for [`SemanticOptions::max_condition_bit_work`].
+    pub const DEFAULT_MAX_CONDITION_BIT_WORK: usize = 4_000_000;
+
+    /// Sets [`SemanticOptions::max_condition_bit_work`].
+    pub const fn with_max_condition_bit_work(mut self, value: Option<usize>) -> Self {
+        self.max_condition_bit_work = value;
+        self
+    }
+
     /// QasmKit lenient preset (the default).
     pub const fn relaxed() -> Self {
         Self {
@@ -289,6 +338,7 @@ impl SemanticOptions {
             allow_gate_param_shadowing: true,
             duplicate_barrier_qubit: DiagnosticPolicy::Warn,
             impossible_if_condition: DiagnosticPolicy::Warn,
+            max_condition_bit_work: Some(Self::DEFAULT_MAX_CONDITION_BIT_WORK),
             non_finite_expr: DiagnosticPolicy::Error,
             custom_gates: Vec::new(),
         }
@@ -301,6 +351,7 @@ impl SemanticOptions {
             allow_gate_param_shadowing: true,
             duplicate_barrier_qubit: DiagnosticPolicy::Error,
             impossible_if_condition: DiagnosticPolicy::Warn,
+            max_condition_bit_work: Some(Self::DEFAULT_MAX_CONDITION_BIT_WORK),
             non_finite_expr: DiagnosticPolicy::Error,
             custom_gates: Vec::new(),
         }
@@ -612,10 +663,16 @@ mod tests {
         let exp = ExpandOptions::strict()
             .with_max_depth(4)
             .with_max_included_files(5)
+            .with_max_include_directives(7)
+            .with_max_resolved_bytes(8)
+            .with_max_diagnostics(9)
             .with_max_expanded_statements(6)
             .with_deduplicate_includes(true);
         assert_eq!(exp.max_depth, 4);
         assert_eq!(exp.max_included_files, 5);
+        assert_eq!(exp.max_include_directives, 7);
+        assert_eq!(exp.max_resolved_bytes, 8);
+        assert_eq!(exp.max_diagnostics, 9);
         assert_eq!(exp.max_expanded_statements, 6);
         assert!(exp.deduplicate_includes);
 

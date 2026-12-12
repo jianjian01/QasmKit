@@ -303,6 +303,13 @@ pub fn emit_resolved(
         HashSet::new()
     };
 
+    let mut placeholders = OpaquePlaceholders {
+        reserved: reserved_names,
+        params: Vec::new(),
+        qubits: Vec::new(),
+        next_param: Some(0),
+        next_qubit: Some(0),
+    };
     let mut emitter = Emitter::new(options)?;
     for qreg in resolved.qregs() {
         emitter.begin_stmt()?;
@@ -355,7 +362,7 @@ pub fn emit_resolved(
                             gate.num_params(),
                             gate.num_qubits(),
                             gate.span(),
-                            &reserved_names,
+                            &mut placeholders,
                         )?;
                     }
                     CustomBuiltinEmit::Reject => {
@@ -795,7 +802,7 @@ impl<'a> Emitter<'a> {
         num_params: usize,
         num_qubits: usize,
         span: Span,
-        reserved: &HashSet<&str>,
+        names: &mut OpaquePlaceholders<'_>,
     ) -> Result<(), EmitError> {
         if num_qubits == 0 {
             return Err(EmitError::EmptyArgumentList { span });
@@ -804,24 +811,36 @@ impl<'a> Emitter<'a> {
         write_ident(&mut self.buf, name, span)?;
         if num_params > 0 || self.options.emit_empty_parens {
             self.buf.push_char('(')?;
-            let mut next_param = Some(0usize);
             for i in 0..num_params {
                 if i > 0 {
                     self.buf.push_str(", ")?;
                 }
-                let synth = synthesize_ident('p', &mut next_param, reserved, span)?;
-                self.buf.push_str(&synth)?;
+                if i == names.params.len() {
+                    names.params.push(synthesize_ident(
+                        'p',
+                        &mut names.next_param,
+                        &names.reserved,
+                        span,
+                    )?);
+                }
+                self.buf.push_str(&names.params[i])?;
             }
             self.buf.push_char(')')?;
         }
         self.buf.push_char(' ')?;
-        let mut next_qubit = Some(0usize);
         for i in 0..num_qubits {
             if i > 0 {
                 self.buf.push_str(", ")?;
             }
-            let synth = synthesize_ident('q', &mut next_qubit, reserved, span)?;
-            self.buf.push_str(&synth)?;
+            if i == names.qubits.len() {
+                names.qubits.push(synthesize_ident(
+                    'q',
+                    &mut names.next_qubit,
+                    &names.reserved,
+                    span,
+                )?);
+            }
+            self.buf.push_str(&names.qubits[i])?;
         }
         self.buf.push_char(';')
     }
@@ -1196,6 +1215,16 @@ fn write_real_literal(buf: &mut OutputBuf, raw: &str, span: Span) -> Result<(), 
         buf.push_str(suffix)?;
     }
     Ok(())
+}
+
+// Formal arguments are local to each declaration. Reuse each conflict-free
+// prefix and scan reserved suffixes only once across all opaque declarations.
+struct OpaquePlaceholders<'a> {
+    reserved: HashSet<&'a str>,
+    params: Vec<String>,
+    qubits: Vec<String>,
+    next_param: Option<usize>,
+    next_qubit: Option<usize>,
 }
 
 fn synthesize_ident(

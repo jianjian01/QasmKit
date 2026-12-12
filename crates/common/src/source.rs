@@ -175,7 +175,7 @@ impl SourceFile {
     /// Returns the 0-based line index and the visible line text preceding
     /// `byte_offset`. If `byte_offset` falls between `\r` and `\n` of a `\r\n`
     /// terminator, that trailing `\r` is stripped.
-    fn line_prefix(&self, byte_offset: u32) -> Option<(usize, &str)> {
+    pub(crate) fn line_prefix(&self, byte_offset: u32) -> Option<(usize, &str)> {
         let offset = byte_offset as usize;
         if offset > self.text.len() || !self.text.is_char_boundary(offset) {
             return None;

@@ -4,7 +4,7 @@
 //! recovers (skipping block comments and emitting a token otherwise), and the
 //! byte cursor strictly advances on each iteration.
 
-use qasmkit_common::{SourceId, Span};
+use qasmkit_common::{Diagnostic, SourceId, Span};
 
 use crate::diagnostic::{self as diag, error, error_labeled};
 use crate::options::ParseOptions;
@@ -12,6 +12,30 @@ use crate::token::{Comment, LexOutput, Token, TokenKind};
 
 /// Lexes `source` registered as `source_id`.
 pub(crate) fn lex(source_id: SourceId, source: &str, options: &ParseOptions) -> LexOutput {
+    lex_with_limit(source_id, source, options, usize::MAX)
+}
+
+/// Lexing and parsing emit only errors. Keep their shared prefix while
+/// continuing recovery even after the include budget has been exhausted.
+pub(crate) struct ParseDiagnostics {
+    pub(crate) entries: Vec<Diagnostic>,
+    pub(crate) limit: usize,
+}
+
+impl ParseDiagnostics {
+    pub(crate) fn push(&mut self, diagnostic: Diagnostic) {
+        if self.entries.len() < self.limit {
+            self.entries.push(diagnostic);
+        }
+    }
+}
+
+pub(crate) fn lex_with_limit(
+    source_id: SourceId,
+    source: &str,
+    options: &ParseOptions,
+    limit: usize,
+) -> LexOutput {
     if !source_len_fits(source.len()) {
         let span = Span::new(source_id, 0, 0);
         return LexOutput {
@@ -20,7 +44,10 @@ pub(crate) fn lex(source_id: SourceId, source: &str, options: &ParseOptions) -> 
                 span,
             }],
             comments: Vec::new(),
-            diagnostics: vec![too_large(source.len(), span)],
+            diagnostics: (limit > 0)
+                .then(|| too_large(source.len(), span))
+                .into_iter()
+                .collect(),
         };
     }
     Lexer {
@@ -29,10 +56,11 @@ pub(crate) fn lex(source_id: SourceId, source: &str, options: &ParseOptions) -> 
         pos: 0,
         source_id,
         options,
-        out: LexOutput {
-            tokens: Vec::new(),
-            comments: Vec::new(),
-            diagnostics: Vec::new(),
+        tokens: Vec::new(),
+        comments: Vec::new(),
+        diagnostics: ParseDiagnostics {
+            entries: Vec::new(),
+            limit,
         },
     }
     .run()
@@ -68,7 +96,9 @@ struct Lexer<'a> {
     pos: usize,
     source_id: SourceId,
     options: &'a ParseOptions,
-    out: LexOutput,
+    tokens: Vec<Token>,
+    comments: Vec<Comment>,
+    diagnostics: ParseDiagnostics,
 }
 
 impl Lexer<'_> {
@@ -105,7 +135,7 @@ impl Lexer<'_> {
                     self.pos += 1;
                     let span = self.span(start, self.pos);
                     self.push(TokenKind::Unknown, start);
-                    self.out.diagnostics.push(
+                    self.diagnostics.push(
                         error(diag::Q2L008, "unrecognized character `=`", span)
                             .with_note("use `==` for comparison"),
                     );
@@ -115,11 +145,15 @@ impl Lexer<'_> {
             debug_assert!(self.pos > start, "lexer cursor must advance");
         }
         let end = self.span(self.bytes.len(), self.bytes.len());
-        self.out.tokens.push(Token {
+        self.tokens.push(Token {
             kind: TokenKind::Eof,
             span: end,
         });
-        self.out
+        LexOutput {
+            tokens: self.tokens,
+            comments: self.comments,
+            diagnostics: self.diagnostics.entries,
+        }
     }
 
     fn peek_at(&self, offset: usize) -> Option<u8> {
@@ -133,7 +167,7 @@ impl Lexer<'_> {
 
     fn push(&mut self, kind: TokenKind, start: usize) {
         let span = self.span(start, self.pos);
-        self.out.tokens.push(Token { kind, span });
+        self.tokens.push(Token { kind, span });
     }
 
     fn single(&mut self, kind: TokenKind) {
@@ -161,7 +195,7 @@ impl Lexer<'_> {
         self.eat_while(|b| b != b'\n' && b != b'\r');
         let text = self.src[start..self.pos].to_owned();
         let span = self.span(start, self.pos);
-        self.out.comments.push(Comment { text, span });
+        self.comments.push(Comment { text, span });
     }
 
     fn block_comment(&mut self) {
@@ -187,7 +221,7 @@ impl Lexer<'_> {
         if !terminated {
             d = d.with_note("the block comment is not terminated before the end of file");
         }
-        self.out.diagnostics.push(d);
+        self.diagnostics.push(d);
     }
 
     fn identifier(&mut self, invalid_start: bool) {
@@ -198,7 +232,7 @@ impl Lexer<'_> {
         if invalid_start && keyword.is_none() {
             let span = self.span(start, self.pos);
             let preview = format_diagnostic_snippet(text, false);
-            self.out.diagnostics.push(error_labeled(
+            self.diagnostics.push(error_labeled(
                 diag::Q2L001,
                 format!("invalid identifier `{preview}`"),
                 span,
@@ -252,7 +286,7 @@ impl Lexer<'_> {
             TokenKind::Integer
         };
         if exponent_missing {
-            self.out.diagnostics.push(error_labeled(
+            self.diagnostics.push(error_labeled(
                 diag::Q2L004,
                 "missing digits in exponent of real literal",
                 span,
@@ -272,10 +306,10 @@ impl Lexer<'_> {
                     format_diagnostic_snippet(&raw[split..], false)
                 ));
             }
-            self.out.diagnostics.push(d);
+            self.diagnostics.push(d);
         }
         if kind == TokenKind::Integer && int_len > 1 && self.bytes[start] == b'0' {
-            self.out.diagnostics.push(error(
+            self.diagnostics.push(error(
                 diag::Q2L002,
                 "integer literal has a leading zero",
                 span,
@@ -307,7 +341,7 @@ impl Lexer<'_> {
     fn finish_unsupported_number(&mut self, start: usize) {
         let span = self.span(start, self.pos);
         let preview = format_diagnostic_snippet(&self.src[start..self.pos], false);
-        self.out.diagnostics.push(
+        self.diagnostics.push(
             error(
                 diag::Q2L008,
                 format!("unsupported numeric literal `{preview}`"),
@@ -331,7 +365,7 @@ impl Lexer<'_> {
         }
         let span = self.span(start, self.pos);
         if quote == b'\'' && !self.options.allow_single_quoted_include {
-            self.out.diagnostics.push(
+            self.diagnostics.push(
                 error(
                     diag::Q2L005,
                     "single-quoted string literal is not allowed",
@@ -341,7 +375,7 @@ impl Lexer<'_> {
             );
         }
         if !terminated {
-            self.out.diagnostics.push(error_labeled(
+            self.diagnostics.push(error_labeled(
                 diag::Q2L006,
                 "unterminated string literal",
                 span,
@@ -379,7 +413,7 @@ impl Lexer<'_> {
                 "non-breaking space (U+00A0) is not whitespace; replace it with an ASCII space",
             );
         }
-        self.out.diagnostics.push(diag);
+        self.diagnostics.push(diag);
         self.push(TokenKind::Unknown, start);
     }
     /// Returns `true` if `pos` begins a valid token or whitespace.

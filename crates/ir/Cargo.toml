@@ -1,0 +1,7 @@
+[package]
+name = "qasmkit-ir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qasmkit-common.workspace = true

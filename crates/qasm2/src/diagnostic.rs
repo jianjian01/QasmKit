@@ -62,8 +62,11 @@ pub const Q2I001: &str = "Q2I001";
 pub const Q2I002: &str = "Q2I002";
 /// `include` nesting depth exceeds [`crate::ExpandOptions::max_depth`].
 pub const Q2I003: &str = "Q2I003";
-/// `include` budget (`max_included_files` or `max_expanded_statements`) exceeded.
+/// `include` directive, resolved byte, expanded file or statement budget exceeded.
 pub const Q2I004: &str = "Q2I004";
+
+/// One canonical include id resolved to different origins or contents.
+pub const Q2I005: &str = "Q2I005";
 
 /// Invalid or duplicate entry in [`crate::SemanticOptions::custom_gates`].
 pub const Q2S001: &str = "Q2S001";
@@ -105,6 +108,8 @@ pub const Q2S018: &str = "Q2S018";
 pub const Q2S019: &str = "Q2S019";
 /// Unexpanded `include` statement encountered by [`crate::analyze_program`].
 pub const Q2S020: &str = "Q2S020";
+/// Condition width checks exceeded the shared work limit.
+pub const Q2S021: &str = "Q2S021";
 
 /// Builds a diagnostic with the given severity, code, and unlabeled primary span.
 pub(crate) fn with_severity(

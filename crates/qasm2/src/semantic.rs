@@ -111,9 +111,12 @@ pub(crate) fn analyze_program(
     version: Option<&VersionHeader>,
     statements: &[Stmt],
     options: &SemanticOptions,
+    embedded: &crate::expand::EmbeddedSources,
 ) -> AnalyzeOutput {
     let mut analyzer = Analyzer {
+        embedded,
         options,
+        condition_work: options.max_condition_bit_work,
         globals: HashMap::new(),
         qregs: Vec::new(),
         cregs: Vec::new(),
@@ -166,7 +169,9 @@ enum LocalSymbol {
 type GateLocals<'s> = HashMap<&'s str, (LocalSymbol, Span)>;
 
 struct Analyzer<'a> {
+    embedded: &'a crate::expand::EmbeddedSources,
     options: &'a SemanticOptions,
+    condition_work: Option<usize>,
     globals: HashMap<String, GlobalSymbol>,
     qregs: Vec<QRegSymbol>,
     cregs: Vec<CRegSymbol>,
@@ -234,6 +239,7 @@ impl Analyzer<'_> {
                 sig.num_qubits,
                 GateKind::CustomBuiltin,
                 Span::DUMMY,
+                None,
             ));
             self.globals
                 .insert(sig.name.clone(), GlobalSymbol::Gate(id));
@@ -540,6 +546,7 @@ impl Analyzer<'_> {
                 body,
             },
             decl.span,
+            self.embedded.get(decl.span.source),
         ));
         self.globals
             .insert(decl.name.name.clone(), GlobalSymbol::Gate(id));
@@ -573,6 +580,7 @@ impl Analyzer<'_> {
                 qubits: decl.qubits.clone(),
             },
             decl.span,
+            self.embedded.get(decl.span.source),
         ));
         self.globals
             .insert(decl.name.name.clone(), GlobalSymbol::Gate(id));
@@ -1136,7 +1144,16 @@ impl Analyzer<'_> {
         };
 
         let width = self.cregs.get(register.index()).map_or(0, CRegSymbol::size);
-        if value.exceeds_bit_width(width) {
+        let Some(exceeds) = value.exceeds_bit_width_with_budget(width, &mut self.condition_work)
+        else {
+            self.emit(error(
+                diag::Q2S021,
+                "condition width checks exceeded max_condition_bit_work",
+                condition.value.span,
+            ));
+            return None;
+        };
+        if exceeds {
             let val_preview = num_snippet(value.as_str());
             let policy = self.options.impossible_if_condition;
             let diag = by_policy(
