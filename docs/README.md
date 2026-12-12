@@ -1,0 +1,49 @@
+# QasmKit 文档
+
+欢迎使用 **QasmKit** —— 一个以 Rust 为核心、零第三方依赖、无文件系统强耦合的 OpenQASM 前端库，面向**量子 SDK、模拟器、编译器、Linter 与 IDE/LSP 工具**。
+
+> **API 详细签名**：本目录侧重上手教程、场景指南、配置对照与规范边界；逐类型、逐方法的完整 API 参考请运行 `cargo doc --workspace --no-deps --open` 查看 Rustdoc。
+
+---
+
+## 按你的目标选文档
+
+| 你想做什么 | 推荐阅读路径 |
+| :--- | :--- |
+| **5 分钟跑通 QasmKit**（读电路、拼电路、导出 QASM） | [快速上手](./getting-started.md) |
+| **理解整体架构与设计承诺**（流水线、严格/宽松、安全边界） | [核心概念](./concepts.md) |
+| **把 OpenQASM 2 接入模拟器或编译器** | [读取与分析电路](./qasm2/analyzing-circuits.md) → [规范兼容性与差异](./qasm2/compatibility.md) |
+| **处理 `include` 与 `qelib1.inc` 标准门库** | [Include 机制与标准库](./qasm2/includes-and-stdlib.md) |
+| **用代码构造电路或清洗不规范 QASM** | [程序构造与规范代码生成](./qasm2/building-and-emitting.md) |
+| **开发 Linter、格式化工具或 IDE / LSP 插件** | [诊断渲染与工具链集成](./qasm2/diagnostics-and-tooling.md) |
+| **查配置默认值 / 诊断码 / `EmitError`** | [配置项速查表](./qasm2/options-reference.md) · [诊断码与错误速查表](./qasm2/diagnostics-reference.md) |
+
+---
+
+## 文档目录
+
+### 入门与总览
+
+- [快速上手](./getting-started.md) — 引入依赖与 3 个最常用场景的完整可运行示例。
+- [核心概念](./concepts.md) — crate 边界、五阶段前端流水线、`strict` 与 `relaxed` 预设、验证凭证与资源预算。
+
+### OpenQASM 2 指南（`qasmkit::qasm2`）
+
+- [读取与分析电路](./qasm2/analyzing-circuits.md) — `analyze`、`VerifiedProgram`、寄存器/门查询、条件广播展开（`iter_expanded` / `collect_expanded`）与零分配 `barrier` 遍历。
+- [Include 机制与标准库](./qasm2/includes-and-stdlib.md) — 内置 `qelib1.inc`（论文原版 23 门 vs Qiskit Legacy 42 门）、`MemoryIncludeResolver`、自定义磁盘解析器、循环检测与去重。
+- [程序构造与规范代码生成](./qasm2/building-and-emitting.md) — `ProgramBuilder` / `GateBodyBuilder`、宽松输入归一化到严格 2.0、`CustomBuiltinEmit` 与输出大小保护。
+- [诊断渲染与工具链集成](./qasm2/diagnostics-and-tooling.md) — `plain` / `rich` / `terminal` 渲染器、单阶段错误恢复、`SourceMap` / `Utf16Position` 与词法校验辅助函数。
+
+### OpenQASM 2 参考手册
+
+- [配置项速查表](./qasm2/options-reference.md) — `ParseOptions`、`ExpandOptions`、`SemanticOptions`、`AnalyzeOptions`、`EmitOptions`、`RenderOptions` 全字段默认值与预设对照。
+- [诊断码与错误速查表](./qasm2/diagnostics-reference.md) — `Q2L`、`Q2P`、`Q2I`、`Q2S` 全部 48 个诊断码与 13 种 `EmitError` 的触发原因及处理建议。
+- [规范兼容性与差异](./qasm2/compatibility.md) — OpenQASM 2.0 规范边界、与 Qiskit / QDK 的显式行为差异以及防耗尽预算机制。
+
+---
+
+## 当前支持状态
+
+- **`qasmkit::common`（共享原语）**：已就绪（源码定位、诊断与渲染、`include` 抽象、版本原语）。
+- **`qasmkit::qasm2`（OpenQASM 2 前端）**：已就绪（词法、语法、展开、内嵌 `qelib1.inc`、语义分析、广播模型、Builder 与严格 2.0 代码生成）。
+- **`qasmkit::qasm3`（OpenQASM 3 前端）**：规划中，将独立实现并与 `qasm2` 保持解耦。
