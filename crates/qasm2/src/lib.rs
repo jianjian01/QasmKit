@@ -1,0 +1,561 @@
+//! OpenQASM 2 frontend for QasmKit.
+//!
+//! This crate provides a zero-dependency, filesystem-free, panic-free OpenQASM 2
+//! pipeline organized into composable stages:
+//!
+//! 1. **Lexing** ([`lex`], [`lex_with_options`], [`lex_in_source`]): scans source
+//!    text into [`Token`]s, out-of-band `//` [`Comment`]s, and lexical diagnostics.
+//! 2. **Parsing** ([`parse`], [`parse_with_options`], [`parse_include`]): builds
+//!    an owned [`Program`] AST with error recovery and expression depth/node budgets.
+//! 3. **Include expansion** ([`expand()`], [`stdlib`]): expands `include` directives
+//!    using an injected [`IncludeResolver`] and embedded `qelib1.inc` presets
+//!    ([`Qelib1::Spec`] or [`Qelib1::QiskitLegacy`]).
+//! 4. **Semantic analysis** ([`analyze`], [`analyze_with_options`], [`analyze_program`]):
+//!    validates declarations, scopes, bounds, broadcasts, and constant angles,
+//!    yielding a [`VerifiedProgram`] proof token on complete success.
+//! 5. **Building & emission** ([`ProgramBuilder`], [`emit()`], [`emit_program`],
+//!    [`emit_resolved`]): constructs synthetic circuits and emits canonical strict
+//!    OpenQASM 2.0 source text.
+//!
+//! Most callers start with the one-shot [`analyze`] / [`analyze_with_options`]
+//! entry points, or [`ProgramBuilder`] + [`emit()`] when generating circuits.
+//!
+//! # Examples
+//!
+//! Analyzing an OpenQASM 2 circuit and expanding register broadcasts:
+//!
+//! ```
+//! use qasmkit_qasm2::{ExpandedOp, analyze};
+//!
+//! let src = r#"
+//! OPENQASM 2.0;
+//! include "qelib1.inc";
+//! qreg q[2];
+//! creg c[2];
+//! h q[0];
+//! cx q[0], q[1];
+//! measure q -> c;
+//! "#;
+//!
+//! let out = analyze("bell.qasm", src);
+//! let verified = out.verified().expect("valid Bell circuit");
+//!
+//! assert_eq!(verified.total_qubits(), 2);
+//! assert_eq!(verified.operations().len(), 3);
+//!
+//! let measure_group = verified.collect_expanded(&verified.operations()[2], 16).unwrap();
+//! assert_eq!(measure_group.ops.len(), 2);
+//! assert!(matches!(measure_group.ops[0], ExpandedOp::Measure { .. }));
+//! ```
+//!
+//! Building a circuit programmatically and emitting strict OpenQASM 2.0:
+//!
+//! ```
+//! use qasmkit_qasm2::{Argument, Expr, ProgramBuilder, emit};
+//!
+//! let mut b = ProgramBuilder::new();
+//! b.include("qelib1.inc")
+//!     .qreg("q", 2)
+//!     .call("h", vec![], vec![Argument::indexed("q", 0)])
+//!     .call(
+//!         "rz",
+//!         vec![Expr::div(Expr::pi_lit(), Expr::int(2))],
+//!         vec![Argument::indexed("q", 0)],
+//!     )
+//!     .call("cx", vec![], vec![Argument::indexed("q", 0), Argument::indexed("q", 1)]);
+//!
+//! let text = emit(&b.build()).unwrap();
+//! assert!(text.starts_with("OPENQASM 2.0;\n"));
+//! assert!(text.contains("rz(pi / 2) q[0];"));
+//! ```
+
+#![warn(missing_docs)]
+
+pub mod ast;
+pub mod bigint;
+pub mod builder;
+pub mod diagnostic;
+pub mod emit;
+pub mod expand;
+mod lexer;
+pub mod options;
+mod parser;
+pub mod resolved;
+mod semantic;
+pub mod stdlib;
+pub mod token;
+
+pub use ast::{
+    Argument, BinaryOp, CxGateOp, Expr, GateCallOp, GateDecl, GateOp, Ident, IfCondition,
+    IncludeParseOutput, IntLiteral, MathFunc, OpaqueDecl, ParseOutput, Program, QOp, RealLiteral,
+    Stmt, UGateOp, UnaryOp, VersionHeader,
+};
+pub use bigint::{ParseUnsignedIntError, UnsignedInt};
+pub use builder::{GateBodyBuilder, ProgramBuilder};
+pub use emit::EmitError;
+pub use expand::{ExpandOutput, IncludeEdge};
+pub use options::{
+    AnalyzeOptions, CustomBuiltinEmit, CustomGateSig, EmitOptions, ExpandOptions, LineEnding,
+    ParseOptions, SemanticOptions,
+};
+pub use resolved::{
+    AnalyzeOutput, BarrierQubitIter, BarrierTargets, BarrierTargetsIter, BroadcastLimitExceeded,
+    CRegId, CRegSymbol, Clbit, ClbitRef, Condition, ConstAngle, ExpandedGroup, ExpandedOp,
+    ExpandedOpIter, FullAnalyzeOutput, FullAnalyzeParts, GateBarrierTargets,
+    GateBarrierTargetsIter, GateExpr, GateId, GateKind, GateQubitId, GateSymbol, MaterializedGroup,
+    ParamId, QRegId, QRegSymbol, Qubit, QubitRef, ResolvedConstExpr, ResolvedGateOp, ResolvedOp,
+    ResolvedProgram, VerifiedProgram,
+};
+pub use stdlib::{
+    QELIB1_QISKIT_LEGACY_ID, QELIB1_SPEC_ID, Qelib1, Qelib1Precedence, Qelib1Resolver,
+    qelib1_canonical_id, qelib1_source,
+};
+pub use token::{Comment, LexOutput, Token, TokenKind};
+
+use qasmkit_common::{
+    ChainIncludeResolver, IncludeResolver, NoopIncludeResolver, SourceId, SourceMap, Span,
+};
+
+/// Returns `true` if `word` is an OpenQASM 2 reserved keyword or built-in word
+/// (for example, `"OPENQASM"`, `"qreg"`, `"U"`, `"CX"`, `"pi"`, `"exp"`).
+///
+/// Note that `"id"` is not a keyword in OpenQASM 2, while `"exp"` is.
+///
+/// # Examples
+///
+/// ```
+/// assert!(qasmkit_qasm2::is_keyword("qreg"));
+/// assert!(qasmkit_qasm2::is_keyword("exp"));
+/// assert!(!qasmkit_qasm2::is_keyword("id"));
+/// ```
+pub fn is_keyword(word: &str) -> bool {
+    TokenKind::keyword(word).is_some()
+}
+
+/// Returns `true` if `name` is a valid non-keyword OpenQASM 2 identifier
+/// matching `[a-z][A-Za-z0-9_]*`.
+///
+/// # Examples
+///
+/// ```
+/// assert!(qasmkit_qasm2::is_valid_ident("q0"));
+/// assert!(qasmkit_qasm2::is_valid_ident("id"));
+/// assert!(!qasmkit_qasm2::is_valid_ident("Q0"));
+/// assert!(!qasmkit_qasm2::is_valid_ident("gate"));
+/// ```
+pub fn is_valid_ident(name: &str) -> bool {
+    semantic::is_valid_ident(name)
+}
+
+/// Returns `true` if `raw` is a canonical OpenQASM 2 unsigned decimal integer
+/// literal (`0 | [1-9][0-9]*`).
+///
+/// # Examples
+///
+/// ```
+/// assert!(qasmkit_qasm2::is_valid_int_literal("0"));
+/// assert!(qasmkit_qasm2::is_valid_int_literal("42"));
+/// assert!(!qasmkit_qasm2::is_valid_int_literal("01"));
+/// assert!(!qasmkit_qasm2::is_valid_int_literal("-1"));
+/// ```
+pub fn is_valid_int_literal(raw: &str) -> bool {
+    parser::is_canonical_uint(raw)
+}
+
+/// Returns `true` if `raw` is a valid OpenQASM 2 real literal (either strict
+/// form containing `.` or lenient exponent-without-decimal form such as `1e-5`).
+///
+/// Use [`is_strict_real_literal`] when strict arXiv:1707.03429 Appendix A
+/// compliance (requiring a decimal point `.`) is needed.
+///
+/// # Examples
+///
+/// ```
+/// assert!(qasmkit_qasm2::is_valid_real_literal("0.25"));
+/// assert!(qasmkit_qasm2::is_valid_real_literal("1e-5"));
+/// assert!(!qasmkit_qasm2::is_valid_real_literal("42"));
+/// assert!(!qasmkit_qasm2::is_valid_real_literal("NaN"));
+/// ```
+pub fn is_valid_real_literal(raw: &str) -> bool {
+    semantic::is_valid_real_literal(raw)
+}
+
+/// Returns `true` if `raw` is a strict OpenQASM 2 real literal containing a
+/// decimal point `.`.
+///
+/// # Examples
+///
+/// ```
+/// assert!(qasmkit_qasm2::is_strict_real_literal("0.25"));
+/// assert!(qasmkit_qasm2::is_strict_real_literal(".5e2"));
+/// assert!(!qasmkit_qasm2::is_strict_real_literal("1e-5"));
+/// ```
+pub fn is_strict_real_literal(raw: &str) -> bool {
+    semantic::is_valid_real_literal(raw) && raw.contains('.')
+}
+
+/// Lexes `source` with the default (relaxed) options as [`SourceId::ROOT`].
+pub fn lex(source: &str) -> LexOutput {
+    lex_in_source(SourceId::ROOT, source, &ParseOptions::default())
+}
+
+/// Lexes `source` with `options` as [`SourceId::ROOT`].
+pub fn lex_with_options(source: &str, options: &ParseOptions) -> LexOutput {
+    lex_in_source(SourceId::ROOT, source, options)
+}
+
+/// Lexes `source` registered as `source_id`.
+pub fn lex_in_source(source_id: SourceId, source: &str, options: &ParseOptions) -> LexOutput {
+    lexer::lex(source_id, source, options)
+}
+
+/// Parses a main OpenQASM 2 program with default (relaxed) options as [`SourceId::ROOT`].
+///
+/// Even when the input contains syntax errors, parsing recovers and returns a
+/// partial [`Program`] alongside all collected diagnostics and comments.
+///
+/// # Examples
+///
+/// ```
+/// use qasmkit_qasm2::parse;
+///
+/// let out = parse("OPENQASM 2.0;\nqreg q[2]\nh q[0];");
+/// assert!(out.has_errors());
+/// assert_eq!(out.program.statements.len(), 2);
+/// ```
+pub fn parse(source: &str) -> ParseOutput {
+    parse_in_source(SourceId::ROOT, source, &ParseOptions::default())
+}
+
+/// Parses a main OpenQASM 2 program with `options` as [`SourceId::ROOT`].
+pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
+    parse_in_source(SourceId::ROOT, source, options)
+}
+
+/// Parses a main OpenQASM 2 program registered as `source_id`.
+pub fn parse_in_source(source_id: SourceId, source: &str, options: &ParseOptions) -> ParseOutput {
+    parser::parse_program(source_id, source, options)
+}
+
+/// Parses an included OpenQASM 2 file (`statement*`) with default (relaxed) options
+/// as [`SourceId::ROOT`].
+pub fn parse_include(source: &str) -> IncludeParseOutput {
+    parse_include_in_source(SourceId::ROOT, source, &ParseOptions::default())
+}
+
+/// Parses an included OpenQASM 2 file (`statement*`) with `options` as [`SourceId::ROOT`].
+pub fn parse_include_with_options(source: &str, options: &ParseOptions) -> IncludeParseOutput {
+    parse_include_in_source(SourceId::ROOT, source, options)
+}
+
+/// Parses an included OpenQASM 2 file (`statement*`) registered as `source_id`.
+pub fn parse_include_in_source(
+    source_id: SourceId,
+    source: &str,
+    options: &ParseOptions,
+) -> IncludeParseOutput {
+    parser::parse_include(source_id, source, options)
+}
+
+/// Expands `include` directives starting from a parsed `program`.
+///
+/// `root_id` is the stable canonical identity of the root source file. Callers
+/// should ensure `program.span.source` corresponds to that entry in `sources`
+/// (if it is synthetic or unregistered, diagnostics fall back to displaying
+/// `root_id`). The returned `comments` and `diagnostics` contain only entries
+/// produced by included files.
+///
+/// Included files are registered into `sources` as they are encountered so
+/// diagnostics in [`ExpandOutput::diagnostics`] remain renderable even when
+/// expansion later stops on a budget error (`Q2I004`); `sources` is not rolled
+/// back on failure, so retrying with the same `SourceMap` appends fresh entries.
+/// When `deduplicate_includes` is `false` and `max_included_files` is already
+/// exhausted, expansion fails fast with `Q2I004` before calling `resolver` (and
+/// therefore before canonical-id cycle detection).
+pub fn expand(
+    root_id: &str,
+    program: &Program,
+    sources: &mut SourceMap,
+    resolver: &dyn IncludeResolver,
+    parse_options: &ParseOptions,
+    expand_options: &ExpandOptions,
+) -> ExpandOutput {
+    expand::expand(
+        root_id,
+        program,
+        sources,
+        resolver,
+        parse_options,
+        expand_options,
+    )
+}
+
+/// Runs semantic analysis on an already-expanded (or include-free) program.
+///
+/// This stage only sees `version` and `statements`. When invoked after manual
+/// [`parse`] or [`expand()`] calls, callers must also verify `has_errors()` on
+/// those earlier outputs before trusting [`AnalyzeOutput::verified`] (or use
+/// [`analyze`] / [`analyze_with_options`], which enforce all four stages).
+///
+/// If a caller-supplied AST contains `Error` nodes, indexed gate-body operands,
+/// or malformed raw versions/identifiers/literals without triggering a semantic
+/// error code, [`AnalyzeOutput::verified`] returns `None` and
+/// [`AnalyzeOutput::into_verified`] may return `Err(vec![])`. Expression checking
+/// recurses with the depth of `Expr`; callers building ASTs outside the parser
+/// are responsible for bounding expression tree depth.
+pub fn analyze_program(
+    version: Option<&VersionHeader>,
+    statements: &[Stmt],
+    options: &SemanticOptions,
+) -> AnalyzeOutput {
+    semantic::analyze_program(version, statements, options)
+}
+
+/// Parses, expands (with embedded [`Qelib1::Spec`] and no external resolver),
+/// and semantically analyzes `source` under [`AnalyzeOptions::default`] (relaxed).
+///
+/// `source_name` serves as both the root canonical identity and initial display name.
+pub fn analyze(source_name: &str, source: &str) -> FullAnalyzeOutput {
+    analyze_with_options(
+        source_name,
+        source,
+        &NoopIncludeResolver,
+        &AnalyzeOptions::default(),
+    )
+}
+
+/// Parses, expands, and semantically analyzes `source` using `resolver` and `options`.
+///
+/// `source_name` serves as both the root canonical identity and initial display name.
+/// Pass it in the canonical form produced by `resolver` (for example `"main.qasm"` rather
+/// than `"./main.qasm"` when using `MemoryIncludeResolver`) so direct cycles back to the
+/// root file are detected on the first hop.
+///
+/// # Examples
+///
+/// ```
+/// use qasmkit_common::MemoryIncludeResolver;
+/// use qasmkit_qasm2::{AnalyzeOptions, Qelib1, analyze_with_options};
+///
+/// let mut resolver = MemoryIncludeResolver::new();
+/// resolver.insert("my.inc", "gate my_bell a, b { h a; cx a, b; }");
+///
+/// let src = r#"
+/// OPENQASM 2.0;
+/// include "qelib1.inc";
+/// include "my.inc";
+/// qreg q[2];
+/// my_bell q[0], q[1];
+/// "#;
+///
+/// let opts = AnalyzeOptions::strict().with_qelib1(Qelib1::QiskitLegacy);
+/// let out = analyze_with_options("main.qasm", src, &resolver, &opts);
+/// assert!(out.verified().is_some());
+/// ```
+pub fn analyze_with_options(
+    source_name: &str,
+    source: &str,
+    resolver: &dyn IncludeResolver,
+    options: &AnalyzeOptions,
+) -> FullAnalyzeOutput {
+    let mut sources = SourceMap::new();
+    let root = match sources.add_file(source_name, source) {
+        Ok(id) => id,
+        Err(err) => {
+            let d = lexer::source_too_large_error(&err, Span::new(SourceId::SYNTHETIC, 0, 0));
+            return FullAnalyzeOutput::new(
+                sources,
+                SourceId::SYNTHETIC,
+                Vec::new(),
+                Vec::new(),
+                vec![d],
+                ResolvedProgram::empty(),
+                false,
+            );
+        }
+    };
+
+    let parsed = parse_in_source(root, source, &options.parse);
+    let expanded = match options.qelib1 {
+        Qelib1::None => expand(
+            source_name,
+            &parsed.program,
+            &mut sources,
+            resolver,
+            &options.parse,
+            &options.expand,
+        ),
+        variant => {
+            let builtin = Qelib1Resolver::new(variant);
+            let chain = match options.qelib1_precedence {
+                Qelib1Precedence::BuiltinFirst => {
+                    ChainIncludeResolver::new().with(builtin).with(resolver)
+                }
+                Qelib1Precedence::UserFirst => {
+                    ChainIncludeResolver::new().with(resolver).with(builtin)
+                }
+            };
+            expand(
+                source_name,
+                &parsed.program,
+                &mut sources,
+                &chain,
+                &options.parse,
+                &options.expand,
+            )
+        }
+    };
+
+    let analyzed = analyze_program(
+        expanded.version.as_ref(),
+        &expanded.statements,
+        &options.semantic,
+    );
+    let (program_result, sem_diags) = analyzed.into_parts();
+    let (resolved, semantic_complete) = match program_result {
+        Ok(verified) => (verified.into_resolved(), true),
+        Err(partial) => (partial, false),
+    };
+
+    let mut comments = parsed.comments;
+    comments.extend(expanded.comments);
+    let mut diagnostics = parsed.diagnostics;
+    diagnostics.extend(expanded.diagnostics);
+    diagnostics.extend(sem_diags);
+
+    FullAnalyzeOutput::new(
+        sources,
+        root,
+        comments,
+        expanded.include_edges,
+        diagnostics,
+        resolved,
+        semantic_complete,
+    )
+}
+
+/// Emits `program` as canonical strict OpenQASM 2.0 using [`EmitOptions::default`].
+///
+/// Callers passing the result of [`parse`] or [`parse_with_options`] should check
+/// `!output.has_errors()` first so error-recovered statements are not silently
+/// exported as clean source. Use [`emit_resolved`] with a one-shot
+/// [`VerifiedProgram`] when end-to-end validity is required.
+pub fn emit(program: &Program) -> Result<String, EmitError> {
+    emit::emit(program)
+}
+
+/// Emits `program` as canonical strict OpenQASM 2.0 with the supplied `options`.
+///
+/// Callers passing the result of [`parse`] or [`parse_with_options`] should check
+/// `!output.has_errors()` first; see [`emit::emit_program`] for version-header
+/// and normalization details.
+///
+/// # Examples
+///
+/// ```
+/// use qasmkit_qasm2::{EmitOptions, LineEnding, emit_program, parse};
+///
+/// let parsed = parse("qreg q[1]; U(+1e-3, 0, 0,) q[0];");
+/// assert!(!parsed.has_errors());
+///
+/// let opts = EmitOptions::new().with_line_ending(LineEnding::CrLf);
+/// let strict = emit_program(&parsed.program, &opts).unwrap();
+/// assert_eq!(strict, "OPENQASM 2.0;\r\nqreg q[1];\r\nU(1.0e-3, 0, 0) q[0];\r\n");
+/// ```
+pub fn emit_program(program: &Program, options: &EmitOptions) -> Result<String, EmitError> {
+    emit::emit_program(program, options)
+}
+
+/// Emits a semantically verified program as canonical strict OpenQASM 2.0 with `options`.
+///
+/// Honors [`EmitOptions::custom_builtins`] and [`EmitOptions::max_output_bytes`];
+/// see [`emit::emit_resolved`] for ordering, custom built-in rejection semantics,
+/// and the [`SemanticOptions`] fields that must match when re-analyzing output.
+///
+/// # Examples
+///
+/// ```
+/// use qasmkit_qasm2::{EmitOptions, analyze, emit_resolved};
+///
+/// let messy = "include 'qelib1.inc'; qreg q[1]; rx(+1e-5,) q[0],;";
+/// let out = analyze("messy.qasm", messy);
+/// let verified = out.verified().expect("valid under relaxed analysis");
+/// let strict = emit_resolved(verified, &EmitOptions::default()).unwrap();
+/// assert!(strict.starts_with("OPENQASM 2.0;\n"));
+/// assert!(strict.contains("rx(1.0e-5) q[0];"));
+/// ```
+pub fn emit_resolved(
+    program: &VerifiedProgram,
+    options: &EmitOptions,
+) -> Result<String, EmitError> {
+    emit::emit_resolved(program, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lex_entries_agree() {
+        let src = "x 1e3;";
+        assert_eq!(lex(src), lex_with_options(src, &ParseOptions::relaxed()));
+        assert!(!lex(src).has_errors());
+        assert!(lex_with_options(src, &ParseOptions::strict()).has_errors());
+        let id = SourceId::new(9);
+        let out = lex_in_source(id, src, &ParseOptions::default());
+        assert_eq!(out.tokens[0].span.source, id);
+    }
+
+    #[test]
+    fn parse_entries_agree() {
+        let src = "qreg q[1];";
+        assert_eq!(
+            parse(src),
+            parse_with_options(src, &ParseOptions::relaxed())
+        );
+        assert!(!parse(src).has_errors());
+        assert!(parse_with_options(src, &ParseOptions::strict()).has_errors());
+        assert_eq!(
+            parse_include(src),
+            parse_include_with_options(src, &ParseOptions::relaxed())
+        );
+        assert!(!parse_include_with_options(src, &ParseOptions::strict()).has_errors());
+        let id = SourceId::new(7);
+        let main_out = parse_in_source(id, src, &ParseOptions::default());
+        assert_eq!(main_out.program.span.source, id);
+        let inc_out = parse_include_in_source(id, src, &ParseOptions::default());
+        assert_eq!(inc_out.statements[0].span().source, id);
+    }
+
+    #[test]
+    fn public_lexical_validation_helpers() {
+        assert!(is_keyword("OPENQASM"));
+        assert!(is_keyword("exp"));
+        assert!(is_keyword("U"));
+        assert!(!is_keyword("id"));
+        assert!(!is_keyword("q0"));
+
+        assert!(is_valid_ident("id"));
+        assert!(is_valid_ident("q_0"));
+        assert!(!is_valid_ident(""));
+        assert!(!is_valid_ident("Q0"));
+        assert!(!is_valid_ident("_q"));
+        assert!(!is_valid_ident("exp"));
+
+        assert!(is_valid_int_literal("0"));
+        assert!(is_valid_int_literal("123456789012345678901234567890"));
+        assert!(!is_valid_int_literal(""));
+        assert!(!is_valid_int_literal("00"));
+        assert!(!is_valid_int_literal("01"));
+        assert!(!is_valid_int_literal("-1"));
+
+        assert!(is_valid_real_literal("0."));
+        assert!(is_valid_real_literal(".5"));
+        assert!(is_valid_real_literal("1e-5"));
+        assert!(is_strict_real_literal("0."));
+        assert!(is_strict_real_literal(".5e2"));
+        assert!(!is_strict_real_literal("1e-5"));
+        assert!(!is_valid_real_literal("42"));
+        assert!(!is_valid_real_literal("NaN"));
+    }
+}
