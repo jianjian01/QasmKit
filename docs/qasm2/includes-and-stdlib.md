@@ -20,6 +20,8 @@ QasmKit 遵循**无文件系统强耦合**原则：库本身不会自动读取�
 > 1. 如果你的电路来自 Qiskit 并调用了 `swap`、`cswap`、`p`、`sx`、`rzz` 等门，请显式启用 `AnalyzeOptions::default().with_qelib1(Qelib1::QiskitLegacy)`。
 > 2. `Qelib1::Spec` 与 `Qelib1::QiskitLegacy` 在 `cu3` 分解上对应不同的 `U` 矩阵相位约定（论文 Eq. (2) 的 $SU(2)$ 约定 vs Qiskit 实首元 `U` 约定）；详见 [规范兼容性与差异](./compatibility.md#2-qelib1inc-门集与-u-相位约定)。
 > 3. 内置 `Qelib1Resolver` 仅对精确小写的 `"qelib1.inc"` 生效，不会拦截 `"./qelib1.inc"` 或 `"dir/qelib1.inc"`。
+>
+> 转换为 IR 时，库门默认仍保留为复合门。`StdlibRecognition::VerifiedQelib1` 只会识别具有内部可信来源且定义闭包逐项匹配的内嵌库门；用户 resolver 提供相同文本不会取得该信任。详见 [QASM 2 与 IR 双向转换](./ir-conversion.md#4-qelib1inc-标准门识别)。
 
 ### 覆盖内置 `qelib1.inc`：`Qelib1Precedence`
 
@@ -181,7 +183,11 @@ impl IncludeResolver for FsIncludeResolver {
 - **展开去重（`deduplicate_includes`，默认 `false`）**：
   - OpenQASM 2 默认按纯文本内联展开。若项目中多个子文件各自写了 `include "qelib1.inc";`，默认会在第二次展开时触发重复门定义 `Q2S002`。
   - 将 `ExpandOptions::default().with_deduplicate_includes(true)` 开启后，同一规范 `id` 只展开一次，**不扣减** `max_included_files` 预算，但仍会在 `include_edges` 中记录依赖边（便于 LSP 跳转与依赖图分析）。
-- **三重防爆炸预算**：
+- **身份冲突（`Q2I005`）** 同一规范 ID 的文本和来源必须一致。已缓存文件再次出现时，先检查冲突，再判断循环与去重。
+- **展开预算**
+  - `max_include_directives`（默认 `4_096`）限制全部指令尝试，包括失败和去重的尝试，超限报告 `Q2I004`。
+  - `max_resolved_bytes`（默认 64 MiB）累计成功解析返回的内容字节数，包括重复、循环和身份冲突的文件，超限报告 `Q2I004`。
+  - `max_diagnostics`（默认 `1_024`）限制展开及引入文件解析所保留的诊断。警告占满额度时，首个错误替换最后一条警告。即使额度为零，仍保留首个错误。
   - `max_depth`（默认 `64`）：超限时报错 `Q2I003`；内部采用显式堆栈迭代展开，不会触发 Rust 调用栈溢出。
   - `max_included_files`（默认 `256`）：超限时报错 `Q2I004`。
   - `max_expanded_statements`（默认 `100_000`）：统计来自被引入文件的累计 AST 权重（**根文件语句不计入此预算**，无 `include` 的超大单文件电路不会被误拦），防止菱形依赖和重复引入大 `gate` 体的指数级放大。
@@ -191,5 +197,5 @@ impl IncludeResolver for FsIncludeResolver {
 ## 相关文档
 
 - 查看 `ExpandOptions` 与 `AnalyzeOptions` 全部默认值：[配置项速查表](./options-reference.md)
-- 查看 `Q2I001`–`Q2I004` 详情：[诊断码与错误速查表](./diagnostics-reference.md)
+- 查看 `Q2I001`–`Q2I005` 详情：[诊断码与错误速查表](./diagnostics-reference.md)
 - 了解与 Qiskit / QDK 的 `include` 查找顺序差异：[规范兼容性与差异](./compatibility.md)

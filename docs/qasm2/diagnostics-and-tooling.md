@@ -132,5 +132,5 @@ assert!(qasm2::is_strict_real_literal("1.0e-5"));
 ## 相关文档
 
 - 查看 `RenderOptions` 与 `SemanticOptions` 全部字段：[配置项速查表](./options-reference.md)
-- 查看全部 48 个诊断码与含义：[诊断码与错误速查表](./diagnostics-reference.md)
+- 查看全部 50 个诊断码与含义：[诊断码与错误速查表](./diagnostics-reference.md)
 - 了解 `analyze_with_options` 与 `include_edges`：[Include 机制与标准库](./includes-and-stdlib.md)

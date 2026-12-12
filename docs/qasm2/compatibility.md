@@ -28,6 +28,8 @@ QasmKit 内置两套权威上游 `qelib1.inc` 预设，避免外部用户混淆�
    - `cu3` 带前置 `u1((lambda+phi)/2) c;`（匹配 Qiskit 实首元 `U` 矩阵约定）。
 
 > **迁移 Qiskit 电路时**：只需在 `AnalyzeOptions` 中添加 `.with_qelib1(Qelib1::QiskitLegacy)` 即可直接支持全部 42 个传统门。
+>
+> 转换为 IR 时，`ToIrOptions::u_convention` 与 `FromIrOptions::u_convention` 必须选择同一约定。可信库识别还会按实际上游定义保留相位修正，详见 [QASM 2 与 IR 双向转换](./ir-conversion.md)。
 
 ---
 

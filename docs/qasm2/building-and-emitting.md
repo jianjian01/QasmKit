@@ -139,6 +139,7 @@ assert!(self_contained.contains("opaque iswap q0, q1;"));
 
 ## 相关文档
 
+- 从 IR 生成 `Program` 并处理标准门定义与相位：[QASM 2 与 IR 双向转换](./ir-conversion.md)
 - 查看 `EmitOptions` 全部字段：[配置项速查表](./options-reference.md#5-emitoptions)
 - 查看 `EmitError` 全部 13 种变体：[诊断码与错误速查表](./diagnostics-reference.md#五源码生成错误emiterror)
 - 了解 `emit_resolved` 重分析时的选项对齐要求：[规范兼容性与差异](./compatibility.md)

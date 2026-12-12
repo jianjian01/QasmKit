@@ -1,6 +1,6 @@
 # 配置项速查表
 
-本页汇总 `qasmkit::qasm2` 与 `qasmkit::common` 中全部公开配置结构体的预设、字段默认值与对应诊断码。所有配置结构体均支持直接修改公开字段或使用链式 `with_*` 方法调整。
+本页汇总 `qasmkit::qasm2` 与 `qasmkit::common` 的主要公开配置结构体、字段默认值与对应诊断码。前端和渲染选项支持直接修改公开字段，并按类型提供链式 `with_*` 方法；`ToIrOptions` 与 `FromIrOptions` 通过公开字段配置。
 
 ---
 
@@ -32,6 +32,9 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `max_depth` | `usize` | `64` | `Q2I003` | 最大 `include` 嵌套层数（根文件深度为 `0`） |
 | `max_included_files` | `usize` | `256` | `Q2I004` | 累计实际展开的最大 `include` 次数 |
+| `max_include_directives` | `usize` | `4_096` | `Q2I004` | 指令总数，含失败和去重的尝试 |
+| `max_resolved_bytes` | `usize` | `64 * 1024 * 1024` | `Q2I004` | 成功解析返回的累计内容字节数，含重复、循环和身份冲突 |
+| `max_diagnostics` | `usize` | `1_024` | — | 展开和解析引入文件时累计保留的诊断数，失败时至少保留首个错误 |
 | `max_expanded_statements` | `usize` | `100_000` | `Q2I004` | 来自被引入文件的累计 AST 权重上限（不含根文件自身语句） |
 | `deduplicate_includes` | `bool` | `false` | — | 设为 `true` 时，同一规范 `ResolvedInclude.id` 仅展开一次（不重复扣减 `max_included_files`，仍记录 `IncludeEdge`） |
 
@@ -47,6 +50,7 @@
 | `allow_gate_param_shadowing` | `bool` | `true` | `true` | `Q2S009` | 允许门形参遮蔽先前已声明的全局门名（论文原版 `qelib1.inc` 自身在 `gate t` 后定义了 `gate cu3(...) c, t`，因此 `strict()` 也默认开启；可手动设为 `false` 作为 Linter 规则） |
 | `duplicate_barrier_qubit` | `DiagnosticPolicy` | `Warn` | `Error` | `Q2S016` | 同一 `barrier` 中出现重复/重叠量子比特的策略 |
 | `impossible_if_condition` | `DiagnosticPolicy` | `Warn` | `Warn` | `Q2S018` | `if (c == n)` 满足 `n >= 2^len(c)`（永假）的策略 |
+| `max_condition_bit_work` | `Option<usize>` | `Some(4_000_000)` | `Some(4_000_000)` | `Q2S021` | 整次分析精确检查条件位宽时累计扫描的十进制分组数，每组最多 9 位，`None` 取消限制 |
 | `non_finite_expr` | `DiagnosticPolicy` | `Error` | `Error` | `Q2S019` | 顶层常量角度表达式求值为 `NaN` 或 `±inf` 的策略 |
 | `custom_gates` | `Vec<CustomGateSig>` | `[]` | `[]` | `Q2S001` | 预注册的自定义内建门签名（无需源码声明 `gate`/`opaque`） |
 
@@ -81,7 +85,37 @@
 
 ---
 
-## 6. `RenderOptions`（`qasmkit::common`）
+## 6. `ToIrOptions`
+
+控制 `to_ir` / `VerifiedProgram::to_ir`。先创建 `ToIrOptions::default()`，再修改公开字段。
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `u_convention` | `UGateConvention` | `Qiskit` | 原生 `U` 的矩阵约定；论文 SU(2) 语义选择 `SpecSu2` |
+| `recognize_stdlib` | `StdlibRecognition` | `None` | 是否识别可信且定义闭包匹配的内嵌 `qelib1` 门 |
+| `max_expanded_ops` | `usize` | `1_000_000` | 广播、门体、条件和相位修正等累计生成指令上限 |
+| `max_work` | `usize` | `10_000_000` | 转换访问、文本与表达式复制预算 |
+| `max_barrier_qubits` | `usize` | `1_000_000` | 显式屏障累计物化的唯一目标位数 |
+| `verify` | `qasmkit::ir::VerifyOptions` | `VerifyOptions::default()` | 输出 IR 的校验预算与数值策略 |
+
+## 7. `FromIrOptions`
+
+控制 `from_ir`，同样通过公开字段配置。
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `u_convention` | `UGateConvention` | `Qiskit` | 输出原生 `U` 的矩阵约定，应与导入端一致 |
+| `drop_uncontrolled_gphase` | `bool` | `false` | 是否显式丢弃无控全局相位并记录 `LQ2W001` 损失 |
+| `synthesize_standard_gate_defs` | `bool` | `true` | 为引用的非原生标准门生成仅依赖 `U`/`CX` 的定义 |
+| `max_statements` | `usize` | `1_000_000` | 顶层与门体累计输出语句上限 |
+| `max_work` | `usize` | `10_000_000` | 导出扫描、表达式及文本复制预算 |
+| `max_barrier_qubits` | `usize` | `1_000_000` | 未对齐前缀尾部与显式屏障的累计展开位数 |
+
+转换语义和 `ConversionLimitKind` 见 [QASM 2 与 IR 双向转换](./ir-conversion.md#8-转换选项与预算)。
+
+---
+
+## 8. `RenderOptions`（`qasmkit::common`）
 
 控制人类可读诊断文本的渲染样式。`RenderOptions::default()` 等价于 `RenderOptions::plain()`。
 

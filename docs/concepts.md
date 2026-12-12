@@ -6,12 +6,13 @@
 
 ## 1. Workspace 结构与版本解耦
 
-QasmKit 由门面库和 3 个独立子 crate 组成：
+QasmKit 由门面库和 4 个子 crate 组成：
 
 ```text
-qasmkit（统一门面 re-export）
-├── qasmkit-common   # 跨版本共享原语：Span / SourceMap / Diagnostic / IncludeResolver / Version
-├── qasmkit-qasm2    # 独立 OpenQASM 2 前端（仅依赖 qasmkit-common）
+qasmkit（统一门面，重导出以下四个子库）
+├── qasmkit-common   # 跨版本共享原语：Span / SourceMap / Diagnostic / IncludeResolver / Version / UnsignedInt
+├── qasmkit-ir       # 版本无关的电路 IR（仅依赖 qasmkit-common）
+├── qasmkit-qasm2    # OpenQASM 2 前端与 IR 转换（依赖 qasmkit-common 和 qasmkit-ir）
 └── qasmkit-qasm3    # 独立 OpenQASM 3 前端（规划中，仅依赖 qasmkit-common）
 ```
 
@@ -55,7 +56,8 @@ OpenQASM 3 并不是 OpenQASM 2.0 的严格超集（例如 `^` 在 2.0 中是幂
 面对不可信外部输入，QasmKit 在每个可能放大的环节都设置了显式上限：
 - **单文件大小**：不超过 `u32::MAX` 字节（`Q2L009` / `SourceTooLargeError`）。
 - **表达式树**：`max_expr_depth`（默认 `256`）与 `max_expr_nodes`（默认 `4_096`，触发 `Q2P014`）；AST 与语义表达式的 `Drop` 及 `emit` 均为显式栈迭代实现，防止深树爆栈。
-- **`include` 展开**：最大嵌套深度（默认 `64`）、最大展开文件数（默认 `256`）、最大展开语句权重（默认 `100_000`），配合迭代展开栈，防止循环与菱形依赖炸弹。
+- **`include` 展开**：最大嵌套深度（默认 `64`）、最大展开文件数（默认 `256`）、最大展开语句权重（默认 `100_000`）。另限制指令尝试次数、累计解析字节数与保留诊断数，详见[配置项速查表](./qasm2/options-reference.md)。
+- **条件位宽检查** 共享 `max_condition_bit_work` 预算，默认最多扫描 `4_000_000` 个十进制分组。
 - **宽寄存器广播与空 `barrier;`** ：空 `barrier;` 以 $O(1)$ 前缀紧凑存储；`collect_expanded(op, max_ops)` 与 `iter_barrier_qubits` 防止宽寄存器触发 OOM。
 - **源码输出**：`EmitOptions::max_output_bytes`（默认 `64 MiB`）配合可失败预分配，防止大量空 `barrier;` 导出时平方级内存放大。
 
@@ -88,3 +90,39 @@ OpenQASM 3 并不是 OpenQASM 2.0 的严格超集（例如 `^` 在 2.0 中是幂
 - 立即跑通示例：[快速上手](./getting-started.md)
 - 深入了解语义模型与广播：[读取与分析电路](./qasm2/analyzing-circuits.md)
 - 查看全部选项预设：[配置项速查表](./qasm2/options-reference.md)
+
+## IR 与双向转换
+
+详细指南见 [IR 中间表示](./ir.md) 和 [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)。
+
+接入已有电路时，可直接依赖 `qasmkit-ir`，通过 `IrBuilder` 构造电路，用 `build_verified` 得到不可变的 `VerifiedIr`。需要修改表结构时，用 `build` 获取 `IrProgram`，编辑后调用 `into_verified` 重新校验。下游可查询 `capabilities()` 和 `profile()` 判断执行需求。
+
+OpenQASM 2 的转换入口位于 `qasmkit::qasm2`。直接依赖 `qasmkit-qasm2` 时，可用 `use qasmkit_qasm2 as qasm2;` 访问相同接口。`verified.to_ir(&options)` 与 `qasm2::to_ir(verified, &options)` 等价。下面的例子先统计复合门调用，再内联并检查逻辑层深，最后导出并重新分析。
+
+```rust
+use qasmkit::{ir, qasm2};
+
+let src = "OPENQASM 2.0; gate pair a,b { U(pi/2,0,pi) a; CX a,b; } qreg q[2]; pair q[0],q[1];";
+let parsed = qasm2::analyze("pair.qasm", src);
+let verified = parsed.verified().unwrap();
+let circuit = verified.to_ir(&qasm2::ToIrOptions::default()).unwrap();
+assert_eq!(ir::analyze_stats(&circuit, &Default::default()).unwrap().total_ops, 1);
+
+let flat = ir::inline_gates(&circuit, &Default::default()).unwrap();
+let stats = ir::analyze_stats(&flat, &Default::default()).unwrap();
+assert_eq!(stats.depth, ir::DepthEstimate::Exact(2));
+
+let lifted = qasm2::from_ir(&flat, &qasm2::FromIrOptions::default()).unwrap();
+let text = qasm2::emit(&lifted.into_program()).unwrap();
+assert!(qasm2::analyze("flat.qasm", &text).verified().is_some());
+```
+
+`analyze_stats` 对每个可达块计数一次，分支两侧都会计入。遇到分支、动态角度或经典计算时，深度为 `DepthEstimate::Dynamic`。静态电路中的屏障同步相关量子位，不增加层数。统计、内联和转换各自限制工作量。统计预算包括稠密层数组初始化和从稀疏表复制的条目。
+
+双向转换默认采用 `UGateConvention::Qiskit`。使用论文的 SU(2) 约定时，两端都应选择 `SpecSu2`。导入默认保留用户和库门定义，`StdlibRecognition::VerifiedQelib1` 只识别来源可信、定义及其依赖通过检查的内嵌库门。导出默认拒绝无法表示的全局相位。显式开启 `drop_uncontrolled_gphase` 时，应在取出程序前检查 `FromIrOutput::phase_losses`，丢失相位的门在受控调用时可能改变相对相位。
+
+导入和导出的错误分别由 `ToIrError` 和 `FromIrError` 表示。两者都提供 `to_diagnostics()` 方法，并在资源超限时用 `ConversionLimitKind` 标明超限的预算。
+
+整数表达式先按整数规则计算，再传给实数门形参。例如，IR 的两个有符号整数相除时，`1 / 2` 得到 `0`，导出到 OpenQASM 2 时保留这个结果。需要半角时可使用实数除数 `2.0`。有符号整数按 `i64` 检查，无符号常量的算术运算限于 `u128`。更宽的无符号字面量可直接比较、取绝对值或提升到有限实数，常量 `popcount` 最多支持 4096 位十进制数字。非法整数运算即使在允许非有限浮点常量时也会被拒绝。
+
+内联必须保留动态实参的读取次数。若展开使一次经典读取被丢弃或重复，`inline_gates` 返回 `InlineError::UnsupportedArgument`。可保留原始复合门调用供下游求值。

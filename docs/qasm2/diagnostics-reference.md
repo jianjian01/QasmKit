@@ -1,11 +1,11 @@
 # 诊断码与错误速查表
 
-OpenQASM 2 前端的诊断码全部导出在 `qasmkit::qasm2::diagnostic` 中，遵循 `Q2<阶段><三位编号>` 的稳定命名规则：
+OpenQASM 2 词法、语法、展开与语义诊断码导出在 `qasmkit::qasm2::diagnostic` 中，遵循 `Q2<阶段><三位编号>` 的稳定命名规则：
 
 - **`Q2L`**（Lexing）：词法阶段（`Q2L001`–`Q2L009`，共 9 个）
 - **`Q2P`**（Parsing）：语法阶段（`Q2P001`–`Q2P015`，共 15 个）
-- **`Q2I`**（Include）：展开阶段（`Q2I001`–`Q2I004`，共 4 个）
-- **`Q2S`**（Semantic）：语义阶段（`Q2S001`–`Q2S020`，共 20 个）
+- **`Q2I`**（Include）：展开阶段（`Q2I001`–`Q2I005`，共 5 个）
+- **`Q2S`**（Semantic）：语义阶段（`Q2S001`–`Q2S021`，共 21 个）
 
 ---
 
@@ -47,18 +47,19 @@ OpenQASM 2 前端的诊断码全部导出在 `qasmkit::qasm2::diagnostic` 中，
 
 ---
 
-## 三、Include 展开诊断（`Q2I001`–`Q2I004`）
+## 三、Include 展开诊断（`Q2I001`–`Q2I005`）
 
 | 诊断码 | 触发原因 | 相关开关 / 处理建议 |
 | :---: | :--- | :--- |
 | `Q2I001` | `IncludeResolver` 解析失败（文件不存在、权限拒绝、I/O 错误），或路径为空串 / 含 NUL (`\0`) 字节 | 检查路径、注册对应文件到 `IncludeResolver`，或检查 `Qelib1` 配置 |
 | `Q2I002` | 检测到循环 `include`（按 `ResolvedInclude.id` 判定活跃展开栈） | 打破循环依赖；配合 `MemoryIncludeResolver` 时传入规范化根名 |
 | `Q2I003` | `include` 嵌套深度超过 `ExpandOptions::max_depth` | 降低嵌套深度或调大 `max_depth` |
-| `Q2I004` | 超出 `max_included_files` 或 `max_expanded_statements` 预算 | 排查菱形重复引入；如属多文件重复引入同一标准头，可开启 `deduplicate_includes` |
+| `Q2I004` | 超出 `max_included_files`、`max_include_directives`、`max_resolved_bytes` 或 `max_expanded_statements` 预算 | 排查重复引入和文件大小，去重后仍计指令与解析字节 |
+| `Q2I005` | 相同规范 ID 对应的文件内容或来源不一致 | 为不同资源分配不同 ID，确保同一 ID 的内容和来源稳定 |
 
 ---
 
-## 四、语义诊断（`Q2S001`–`Q2S020`）
+## 四、语义诊断（`Q2S001`–`Q2S021`）
 
 | 诊断码 | 触发原因 | 相关开关 / 处理建议 |
 | :---: | :--- | :--- |
@@ -82,6 +83,7 @@ OpenQASM 2 前端的诊断码全部导出在 `qasmkit::qasm2::diagnostic` 中，
 | `Q2S018` | `if (c == n)` 中的常量 `n >= 2^len(c)`（条件永远不可能为真） | 核对常量值与经典寄存器宽度，或通过 `impossible_if_condition` 调整策略 |
 | `Q2S019` | 顶层常量角度表达式求值出现 `NaN` 或 `±inf`（如 `1/0`、`ln(-1)`、`sqrt(-1)`） | 修正数学表达式，或通过 `non_finite_expr` 调整策略 |
 | `Q2S020` | 直接调用 `analyze_program` 时遇到了尚未展开的 `include` 语句 | 先调用 `expand()` 展开，或直接使用一站式 `analyze` / `analyze_with_options` |
+| `Q2S021` | 条件常量位宽检查耗尽累计工作预算 | 检查报错位置的字面量及之前的宽条件，按需调整 `max_condition_bit_work` |
 
 ---
 
@@ -104,6 +106,34 @@ OpenQASM 2 前端的诊断码全部导出在 `qasmkit::qasm2::diagnostic` 中，
 | `InvalidIndent` | `EmitOptions::indent` 包含 ASCII 空格和 `\t` 之外的字符 |
 | `OutputTooLarge` | 输出大小超过 `EmitOptions::max_output_bytes` 或触发内存预留失败 |
 | `UnemittableCustomBuiltin` | `emit_resolved` 在 `CustomBuiltinEmit::Reject` 模式下遇到了自定义内建门引用 |
+
+---
+
+## 六、IR 转换错误与相位警告
+
+`to_ir` 返回 `ToIrError`，`from_ir` 返回 `FromIrError`；两者通过 `to_diagnostics()` 生成诊断。这些转换码不属于 `qasm2::diagnostic` 中的 `Q2...` 常量。
+
+| 诊断码 | 对应错误 | 含义 |
+| :--- | :--- | :--- |
+| `LQ2001` | `ToIrError::ResourceLimit` | 转换或输出 IR 的某项预算耗尽，`ConversionLimitKind` 指明类别 |
+| `LQ2002` | `ToIrError::NonFiniteConstant` | 默认有限性策略拒绝非有限顶层角度 |
+| `LQ2003` | `ToIrError::AllocationFailed` | 转换工作区或输出的可失败分配失败 |
+| `LQ2004` | `ToIrError::RepresentationOverflow` | 宽度、位池或句柄超出 IR 的 `u32` 表示范围 |
+| `LQ2005` | `ToIrError::InternalInvariant` | 已验证输入或内部映射违反转换不变量 |
+| 透传 `IR...` | `ToIrError::Verification` | 原样返回 IR 校验错误，不另配 `LQ2` 错误码 |
+| `LQ2101` | `FromIrError::UnsupportedFeature` | IR 特性无法无损表示为 QASM 2，见 `feature` |
+| `LQ2102` | `FromIrError::UnrepresentableGlobalPhase` | 同作用域仍有不可表示的全局相位 |
+| `LQ2103` | `FromIrError::UncoveredQubit` | 被引用逻辑位未被任何已声明 `QubitReg` 覆盖 |
+| `LQ2104` | `FromIrError::InvalidIdentifier` | 名称不满足 QASM 2 标识符规则 |
+| `LQ2105` | `FromIrError::NameConflict` | 寄存器、用户门或标准门规范名在全局命名空间冲突 |
+| `LQ2106` | `FromIrError::UnsupportedMultiOpIf` | 多操作条件写回条件寄存器，且无法精确回折为整寄存器测量 |
+| `LQ2107` | `FromIrError::NonFiniteConstant` | 非有限值或非法整数运算无法输出 |
+| `LQ2108` | `FromIrError::ResourceLimit` | 输出语句、工作或屏障预算耗尽 |
+| `LQ2109` | `FromIrError::AllocationFailed` | 导出工作区或 AST 的可失败分配失败 |
+| `LQ2110` | `FromIrError::InternalInvariant` | 已验证 IR 违反导出器依赖的内部不变量 |
+| `LQ2W001` | `FromIrOutput::phase_loss_diagnostics()` | 显式 `drop_uncontrolled_gphase` 模式记录的相位损失警告 |
+
+详细触发条件和处理建议见 [QASM 2 与 IR 双向转换](./ir-conversion.md#9-转换错误与相位警告)。
 
 ---
 

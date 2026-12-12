@@ -254,8 +254,33 @@ OpenQASM 2 允许任意宽度的经典寄存器（例如 `creg c[256];`）和超
 
 ---
 
+## 7. 在 QASM 2 与 IR 之间转换
+
+只依赖 `qasmkit-qasm2` 即可完成下面的往返。使用根库时，将第一行换成 `use qasmkit::qasm2;` 即可。
+
+```rust
+use qasmkit_qasm2 as qasm2;
+
+let src = "OPENQASM 2.0; qreg q[2]; creg c[2]; CX q[0],q[1]; measure q -> c;";
+let input = qasm2::analyze("input.qasm", src).into_verified().unwrap();
+let ir = input.to_ir(&qasm2::ToIrOptions::default()).unwrap();
+let output = qasm2::from_ir(&ir, &qasm2::FromIrOptions::default()).unwrap();
+assert!(!output.has_phase_loss());
+let text = qasm2::emit(&output.into_program()).unwrap();
+let checked = qasm2::analyze("output.qasm", &text).into_verified().unwrap();
+assert_eq!(checked.total_qubits(), 2);
+```
+
+`input.to_ir(&options)` 等价于 `qasm2::to_ir(&input, &options)`。转换会展开寄存器广播，往返后源码的拼写、注释和 `include` 布局可能改变。
+
+完整的 U 相位约定、可信标准库识别、条件回折、可表示子集、转换预算与错误码见 [QASM 2 与 IR 双向转换](./ir-conversion.md)；构造、内联和统计见 [IR 中间表示](../ir.md)。
+
+---
+
 ## 相关文档
 
+- 双向转换的完整规则：[QASM 2 与 IR 双向转换](./ir-conversion.md)
+- IR 构造、校验、内联与统计：[IR 中间表示](../ir.md)
 - 配置自定义文件与 `qelib1.inc`：[Include 机制与标准库](./includes-and-stdlib.md)
 - 查看全部语义检查开关：[配置项速查表](./options-reference.md)
-- 查看全部语义诊断码（`Q2S001`–`Q2S020`）：[诊断码与错误速查表](./diagnostics-reference.md)
+- 查看全部语义诊断码（`Q2S001`–`Q2S021`）：[诊断码与错误速查表](./diagnostics-reference.md)

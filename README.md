@@ -4,10 +4,11 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 
 ## 核心特性
 
-- **双版本独立前端**：OpenQASM 2（`qasmkit::qasm2`）与 OpenQASM 3（`qasmkit::qasm3`，规划中）独立实现，仅在 `qasmkit::common` 共享源码定位、诊断渲染与 `include` 抽象。
+- **双版本独立前端**：OpenQASM 2（`qasmkit::qasm2`）与 OpenQASM 3（`qasmkit::qasm3`，规划中）独立实现，互不依赖。通用模块 `qasmkit::common` 提供源码定位、诊断渲染与 `include` 抽象。
 - **手写无 `panic!` 前端与错误恢复**：任意非法输入均产出结构化诊断与部分 AST，带显式表达式深度/节点、`include` 展开、广播物化与输出字节预算保护。
 - **无磁盘耦合 & 内嵌标准库**：通过 `IncludeResolver` 注入 `include` 解析，内嵌论文原版 23 门 `qelib1.inc`（`Qelib1::Spec`）与 Qiskit 传统 42 门扩展（`Qelib1::QiskitLegacy`），兼容 WASM 与沙箱环境。
 - **完整 OpenQASM 2 流水线**：支持词法、语法、`include` 展开、语义分析、寄存器广播展开、代码构建（`ProgramBuilder`）与规范严格 OpenQASM 2.0 导出（`emit` / `emit_resolved`）。
+- **电路 IR 与双向转换**。用 `VerifiedProgram::to_ir` 或 `qasm2::to_ir` 将已验证的 OpenQASM 2 程序转换为 IR，进行门内联、基集分解和深度统计。用 `qasm2::from_ir` 将可表示的 IR 转回 OpenQASM 2 AST。详见 [IR 与双向转换](docs/concepts.md#ir-与双向转换)。
 - **工具链友好**：提供 1-based `LineCol`、LSP 0-based `Utf16Position` 与 `plain` / `rich` / `terminal` 三档类 `rustc` 诊断渲染器；公开类型为值语义，便于后续桥接 PyO3 / WASM / C ABI。
 
 ## 快速示例
@@ -53,9 +54,10 @@ assert!(qasm.starts_with("OPENQASM 2.0;\n"));
 
 | Crate | 状态 | 职责 |
 | :--- | :---: | :--- |
-| `qasmkit` | 就绪 | 统一门面库，对外 re-export `common`、`qasm2`、`qasm3` |
+| `qasmkit` | 就绪 | 统一门面库，对外 re-export `common`、`ir`、`qasm2`、`qasm3` |
 | `qasmkit-common` | 就绪 | `Span` / `SourceMap`（含 UTF-16）/ `Diagnostic` & 渲染器 / `IncludeResolver` / `Version` |
-| `qasmkit-qasm2` | 就绪 | OpenQASM 2 词法、语法、`include` 展开、内嵌 `qelib1.inc`、语义分析、Builder 与严格 2.0 源码生成 |
+| `qasmkit-ir` | 就绪 | 语言无关的电路表示、构造、校验、分析与变换，仅依赖 `qasmkit-common` |
+| `qasmkit-qasm2` | 就绪 | OpenQASM 2 词法、语法、`include` 展开、内嵌 `qelib1.inc`、语义分析、Builder、严格 2.0 源码生成及 IR 双向转换，直接依赖 `qasmkit-common` 和 `qasmkit-ir` |
 | `qasmkit-qasm3` | 规划中 | 独立的 OpenQASM 3.x 前端 |
 
 ## 文档
