@@ -38,11 +38,6 @@ fn execute_text(args: &CheckArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
-    let analyze_opts = args
-        .common
-        .frontend
-        .build_analyze_options(ctx.limits.max_resolved_bytes);
-
     let mut overall_status = ExitStatus::Ok;
     let mut wrote_any_stderr = false;
     let mut remaining_stderr_bytes = ctx.limits.max_output_bytes;
@@ -66,7 +61,7 @@ fn execute_text(args: &CheckArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
             }
         };
 
-        let analyzed = analyze_input(&loaded, &search_dirs, &analyze_opts);
+        let analyzed = analyze_input(&loaded, &search_dirs, &args.common.frontend, &ctx.limits);
         let file_status = classify_analysis(&analyzed, args.deny_warnings);
 
         if !analyzed.output.diagnostics().is_empty() {
@@ -156,11 +151,6 @@ fn execute_json(args: &CheckArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
-    let analyze_opts = args
-        .common
-        .frontend
-        .build_analyze_options(ctx.limits.max_resolved_bytes);
-
     let mut overall_status = ExitStatus::Ok;
     for spec in &args.inputs {
         let loaded = match load_input(spec, ctx.stdin, ctx.limits.max_root_bytes) {
@@ -181,7 +171,7 @@ fn execute_json(args: &CheckArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
             }
         };
 
-        let analyzed = analyze_input(&loaded, &search_dirs, &analyze_opts);
+        let analyzed = analyze_input(&loaded, &search_dirs, &args.common.frontend, &ctx.limits);
         let file_status = classify_analysis(&analyzed, args.deny_warnings);
         let item_ok = file_status == ExitStatus::Ok;
 

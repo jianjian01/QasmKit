@@ -21,9 +21,7 @@ use crate::output::{
     emit_stage_diagnostics, render_plain_error, render_plain_note, write_command_output,
     write_stderr, write_stdout,
 };
-use crate::pipeline::{
-    analyze_input, classify_analysis, classify_sim_error, classify_to_ir_error, lower_to_ir,
-};
+use crate::pipeline::{analyze_input, classify_analysis, classify_sim_error, lower_analyzed_to_ir};
 
 /// Structured sampling report shared by text and JSON output.
 #[derive(Debug, PartialEq, Eq)]
@@ -272,11 +270,7 @@ fn execute_text(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
-    let analyze_opts = args
-        .common
-        .frontend
-        .build_analyze_options(ctx.limits.max_resolved_bytes);
-    let analyzed = analyze_input(&loaded, &search_dirs, &analyze_opts);
+    let analyzed = analyze_input(&loaded, &search_dirs, &args.common.frontend, &ctx.limits);
 
     let mut wrote_stderr = false;
     if !analyzed.output.diagnostics().is_empty() {
@@ -294,29 +288,27 @@ fn execute_text(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         wrote_stderr = true;
     }
 
-    let Some(verified) = analyzed.output.verified() else {
+    if !analyzed.output.is_verified() {
         return classify_analysis(&analyzed, false);
-    };
+    }
 
-    let ir = match lower_to_ir(verified) {
+    let ir = match lower_analyzed_to_ir(&analyzed) {
         Ok(ir) => ir,
-        Err(err) => {
-            let mut diags = err.to_diagnostics();
-            if diags.is_empty() {
-                diags.push(Diagnostic::error(err.to_string()));
+        Err((diags, status)) => {
+            if !diags.is_empty()
+                && let Err(io_status) = emit_stage_diagnostics(
+                    &diags,
+                    analyzed.output.sources(),
+                    &render_opts,
+                    ctx.limits.max_output_bytes,
+                    wrote_stderr,
+                    use_color,
+                    ctx.stderr,
+                )
+            {
+                return io_status;
             }
-            if let Err(status) = emit_stage_diagnostics(
-                &diags,
-                analyzed.output.sources(),
-                &render_opts,
-                ctx.limits.max_output_bytes,
-                wrote_stderr,
-                use_color,
-                ctx.stderr,
-            ) {
-                return status;
-            }
-            return classify_to_ir_error(&err);
+            return status;
         }
     };
 
@@ -425,12 +417,8 @@ fn execute_json(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
-    let analyze_opts = args
-        .common
-        .frontend
-        .build_analyze_options(ctx.limits.max_resolved_bytes);
-    let analyzed = analyze_input(&loaded, &search_dirs, &analyze_opts);
-    let Some(verified) = analyzed.output.verified() else {
+    let analyzed = analyze_input(&loaded, &search_dirs, &args.common.frontend, &ctx.limits);
+    if !analyzed.output.is_verified() {
         let status = classify_analysis(&analyzed, false);
         return emit_sample_json(
             args,
@@ -443,18 +431,13 @@ fn execute_json(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
             status,
             use_color,
         );
-    };
+    }
 
-    let ir = match lower_to_ir(verified) {
+    let ir = match lower_analyzed_to_ir(&analyzed) {
         Ok(ir) => ir,
-        Err(err) => {
+        Err((stage_diags, status)) => {
             let mut diags = analyzed.output.diagnostics().to_vec();
-            let stage_diags = err.to_diagnostics();
-            if stage_diags.is_empty() {
-                diags.push(Diagnostic::error(err.to_string()));
-            } else {
-                diags.extend(stage_diags);
-            }
+            diags.extend(stage_diags);
             return emit_sample_json(
                 args,
                 ctx,
@@ -463,7 +446,7 @@ fn execute_json(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
                 &diags,
                 analyzed.output.sources(),
                 None,
-                classify_to_ir_error(&err),
+                status,
                 use_color,
             );
         }

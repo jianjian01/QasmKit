@@ -48,6 +48,7 @@ dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
  "qasmkit-qasm2",
+ "qasmkit-qasm3",
  "qasmkit-sim",
  "rustix",
 ]

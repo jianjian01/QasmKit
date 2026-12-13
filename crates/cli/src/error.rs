@@ -48,10 +48,13 @@ impl ExitStatus {
     }
 }
 
-/// Returns `true` if `code` is an OpenQASM 2 frontend diagnostic code dedicated
-/// strictly to resource/budget exhaustion (mapped to exit code `4`).
+/// Returns `true` if `code` is an OpenQASM 2 or OpenQASM 3 frontend diagnostic
+/// code dedicated strictly to resource/budget exhaustion (mapped to exit code `4`).
 pub fn is_frontend_budget_code(code: &str) -> bool {
-    matches!(code, "Q2L009" | "Q2P014" | "Q2I003" | "Q2I004" | "Q2S021")
+    matches!(
+        code,
+        "Q2L009" | "Q2P014" | "Q2I003" | "Q2I004" | "Q2S021" | "Q3R001"
+    )
 }
 
 /// Failure while parsing command-line arguments before any input is read.

@@ -1,6 +1,7 @@
 //! Implementation of `qasmkit expand`.
 
 use qasmkit_qasm2::emit_resolved;
+use qasmkit_qasm3 as qasm3;
 
 use crate::args::ExpandArgs;
 use crate::commands::RunContext;
@@ -12,10 +13,11 @@ use crate::output::{
     write_stderr,
 };
 use crate::pipeline::{
-    analyze_input, classify_analysis, classify_emit_error, emit_error_to_diagnostic,
+    AnalyzedProgram, analyze_input, classify_analysis, classify_emit_error,
+    classify_qasm3_emit_error, emit_error_to_diagnostic, qasm3_emit_error_to_diagnostic,
 };
 
-/// Executes `qasmkit expand` on one OpenQASM 2.0 input, emitting self-contained source.
+/// Executes `qasmkit expand` on one OpenQASM 2/3 input, emitting self-contained source.
 pub fn execute(args: &ExpandArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
     let use_color = args
         .common
@@ -41,11 +43,7 @@ pub fn execute(args: &ExpandArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
-    let analyze_opts = args
-        .common
-        .frontend
-        .build_analyze_options(ctx.limits.max_resolved_bytes);
-    let analyzed = analyze_input(&loaded, &search_dirs, &analyze_opts);
+    let analyzed = analyze_input(&loaded, &search_dirs, &args.common.frontend, &ctx.limits);
 
     let mut wrote_stderr = false;
     if !analyzed.output.diagnostics().is_empty() {
@@ -63,39 +61,77 @@ pub fn execute(args: &ExpandArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         wrote_stderr = true;
     }
 
-    let Some(verified) = analyzed.output.verified() else {
+    if !analyzed.output.is_verified() {
         return classify_analysis(&analyzed, false);
-    };
+    }
 
-    let emit_opts = ctx.limits.build_emit_options();
-    let emitted = match emit_resolved(verified, &emit_opts) {
-        Ok(text) => text,
-        Err(err @ qasmkit_qasm2::EmitError::OutputTooLarge { .. }) => {
-            if wrote_stderr {
-                let _ = write_stderr(ctx.stderr, "\n");
+    let emitted = match &analyzed.output {
+        AnalyzedProgram::Qasm2(out) => {
+            let Some(verified) = out.verified() else {
+                return classify_analysis(&analyzed, false);
+            };
+            let emit_opts = ctx.limits.build_emit_options();
+            match emit_resolved(verified, &emit_opts) {
+                Ok(text) => text,
+                Err(err @ qasmkit_qasm2::EmitError::OutputTooLarge { .. }) => {
+                    if wrote_stderr {
+                        let _ = write_stderr(ctx.stderr, "\n");
+                    }
+                    let msg = render_plain_error(&err.to_string(), use_color);
+                    let _ = write_stderr(ctx.stderr, &msg);
+                    return ExitStatus::ResourceLimit;
+                }
+                Err(err) => {
+                    let diags = [emit_error_to_diagnostic(
+                        &err,
+                        analyzed.output.sources(),
+                        false,
+                    )];
+                    if let Err(status) = emit_stage_diagnostics(
+                        &diags,
+                        analyzed.output.sources(),
+                        &render_opts,
+                        ctx.limits.max_output_bytes,
+                        wrote_stderr,
+                        use_color,
+                        ctx.stderr,
+                    ) {
+                        return status;
+                    }
+                    return classify_emit_error(&err);
+                }
             }
-            let msg = render_plain_error(&err.to_string(), use_color);
-            let _ = write_stderr(ctx.stderr, &msg);
-            return ExitStatus::ResourceLimit;
         }
-        Err(err) => {
-            let diags = [emit_error_to_diagnostic(
-                &err,
-                analyzed.output.sources(),
-                false,
-            )];
-            if let Err(status) = emit_stage_diagnostics(
-                &diags,
-                analyzed.output.sources(),
-                &render_opts,
-                ctx.limits.max_output_bytes,
-                wrote_stderr,
-                use_color,
-                ctx.stderr,
-            ) {
-                return status;
+        AnalyzedProgram::Qasm3(out) => {
+            let Some(verified) = out.verified() else {
+                return classify_analysis(&analyzed, false);
+            };
+            let emit_opts = qasm3::EmitOptions {
+                inline_includes: true,
+                preserve_stdlib_include: true,
+                max_bytes: ctx.limits.max_output_bytes,
+            };
+            match qasm3::emit_resolved(verified, &emit_opts) {
+                Ok(text) => text,
+                Err(err) => {
+                    let diags = [qasm3_emit_error_to_diagnostic(
+                        &err,
+                        analyzed.output.sources(),
+                    )];
+                    if let Err(status) = emit_stage_diagnostics(
+                        &diags,
+                        analyzed.output.sources(),
+                        &render_opts,
+                        ctx.limits.max_output_bytes,
+                        wrote_stderr,
+                        use_color,
+                        ctx.stderr,
+                    ) {
+                        return status;
+                    }
+                    return classify_qasm3_emit_error(&err);
+                }
             }
-            return classify_emit_error(&err);
         }
     };
 

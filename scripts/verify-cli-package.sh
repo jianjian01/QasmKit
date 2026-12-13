@@ -10,7 +10,7 @@ export CARGO_TARGET_DIR="$work/target"
 # Cargo 1.97.1 can fail with "no hash listed" when verifying unpublished
 # workspace dependencies. Compile and test the archives via cargo install.
 cargo package --locked --offline --allow-dirty --no-verify \
-    -p qasmkit-common -p qasmkit-ir -p qasmkit-qasm2 -p qasmkit-sim -p qasmkit-cli
+    -p qasmkit-common -p qasmkit-ir -p qasmkit-qasm2 -p qasmkit-qasm3 -p qasmkit-sim -p qasmkit-cli
 cargo vendor --locked --offline "$work/vendor" > "$work/sources.toml"
 
 export CARGO_HOME="$work/cargo-home"
@@ -24,7 +24,7 @@ for archive in target/package/qasmkit-*.crate; do
         > "vendor/$(basename "$archive" .crate)/.cargo-checksum.json"
 done
 # Re-run normal Cargo verification for each package with isolated dependencies.
-for package in qasmkit-common qasmkit-ir qasmkit-qasm2 qasmkit-sim qasmkit-cli; do
+for package in qasmkit-common qasmkit-ir qasmkit-qasm2 qasmkit-qasm3 qasmkit-sim qasmkit-cli; do
     (cd "$repo" && cargo package --offline --locked --allow-dirty --config "$work/sources.toml" -p "$package")
 done
 cargo install --config "$work/sources.toml" --locked --offline --root "$work/install" qasmkit-cli
@@ -49,4 +49,22 @@ for source in circuit normalize expand decompose; do
     fi
     "$cli" sample --shots 4 --seed 7 "$source.qasm" > counts.txt
     grep -Fx '  1: 4' counts.txt
+done
+
+cat > circuit3.qasm <<'QASM3'
+OPENQASM 3.0;
+include "stdgates.inc";
+qubit q;
+bit[1] c;
+reset q;
+x q;
+c[0] = measure q;
+QASM3
+
+"$cli" check circuit3.qasm
+"$cli" normalize circuit3.qasm > normalize3.qasm
+"$cli" check normalize3.qasm
+for source in circuit3 normalize3; do
+    "$cli" sample --shots 4 --seed 7 "$source.qasm" > counts3.txt
+    grep -Fx '  1: 4' counts3.txt
 done

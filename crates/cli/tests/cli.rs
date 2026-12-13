@@ -393,14 +393,23 @@ no_such_gate q[0];
     assert!(stderr.contains("multi_err.qasm:4:"), "{stderr}");
     assert!(stderr.contains("multi_err.qasm:5:"), "{stderr}");
 
-    // Explicit OpenQASM 3.0 header is rejected with Q2P003 in both relaxed and strict modes.
+    // Explicit `--lang qasm2` rejects OpenQASM 3.0 header with Q2P003 in both presets,
+    // while default auto-detection routes OpenQASM 3.0 to the QASM 3 frontend.
     dir.write("qasm3.qasm", "OPENQASM 3.0;\nqubit q;\n");
     for extra in ["--relaxed", "--strict"] {
-        let out = run_cli(&dir.path, &["check", extra, "qasm3.qasm"]);
+        let out = run_cli(&dir.path, &["check", "--lang=qasm2", extra, "qasm3.qasm"]);
         assert_eq!(out.status.code(), Some(1), "preset {extra}");
         let stderr = stderr_str(&out);
         assert!(stderr.contains("Q2P003"), "{stderr}");
         assert!(stderr.contains("qasm3.qasm:1:10"), "{stderr}");
+
+        let auto = run_cli(&dir.path, &["check", extra, "qasm3.qasm"]);
+        assert_eq!(
+            auto.status.code(),
+            Some(0),
+            "auto {extra}: {}",
+            stderr_str(&auto)
+        );
     }
 }
 
@@ -1384,10 +1393,24 @@ if (c == 0) measure q -> c;
     assert!(strict_no_ver.stdout.is_empty());
     assert!(stderr_str(&strict_no_ver).contains("Q2P001"));
 
-    let qasm3 = run_cli_with_stdin(&dir.path, &["normalize", "-"], b"OPENQASM 3.0;\nqubit q;\n");
-    assert_eq!(qasm3.status.code(), Some(1));
-    assert!(qasm3.stdout.is_empty());
-    assert!(stderr_str(&qasm3).contains("Q2P003"));
+    let qasm3_as_2 = run_cli_with_stdin(
+        &dir.path,
+        &["normalize", "--lang", "qasm2", "-"],
+        b"OPENQASM 3.0;\nqubit q;\n",
+    );
+    assert_eq!(qasm3_as_2.status.code(), Some(1));
+    assert!(qasm3_as_2.stdout.is_empty());
+    assert!(stderr_str(&qasm3_as_2).contains("Q2P003"));
+
+    let qasm3_auto =
+        run_cli_with_stdin(&dir.path, &["normalize", "-"], b"OPENQASM 3.0;\nqubit q;\n");
+    assert_eq!(
+        qasm3_auto.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&qasm3_auto)
+    );
+    assert_eq!(stdout_str(&qasm3_auto), "OPENQASM 3.0;\nqubit q;\n");
 
     // Relaxed empty `barrier;` fails with `EmptyBarrier` + hint to use `expand`, without writing `-o`.
     dir.write(
@@ -2670,4 +2693,165 @@ fn json_errors_never_create_or_replace_files_even_with_force() {
             assert_eq!(fs::read(dir.path.join("out.json")).unwrap(), b"keep");
         }
     }
+}
+
+#[test]
+fn qasm3_all_commands_and_cross_version_workflow() {
+    let dir = TempDir::new("qasm3-cli-e2e");
+    dir.write("helper.inc", "gate prep a {\n  h a;\n}\n");
+    dir.write(
+        "bell3.qasm",
+        "\
+OPENQASM 3.0;
+include \"stdgates.inc\";
+include \"helper.inc\";
+qubit[2] q;
+bit[2] c;
+reset q;
+prep q[0];
+cx q[0], q[1];
+c = measure q;
+",
+    );
+
+    // 1. check (text & json) + mixed QASM 2 / QASM 3 check.
+    dir.write(
+        "q2.qasm",
+        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\nx q[0];\nmeasure q -> c;\n",
+    );
+    let chk = run_cli(&dir.path, &["check", "--strict", "bell3.qasm", "q2.qasm"]);
+    assert_eq!(chk.status.code(), Some(0), "{}", stderr_str(&chk));
+
+    let chk_json = run_cli(&dir.path, &["check", "--format=json", "bell3.qasm"]);
+    assert_eq!(chk_json.status.code(), Some(0));
+    let root = parse_json_stdout(&chk_json);
+    assert!(root.field("results").as_array()[0].field("ok").as_bool());
+
+    // 2. normalize preserves include directives and passes strict check.
+    let norm = run_cli(&dir.path, &["normalize", "bell3.qasm"]);
+    assert_eq!(norm.status.code(), Some(0), "{}", stderr_str(&norm));
+    let norm_src = stdout_str(&norm);
+    assert!(norm_src.starts_with("OPENQASM 3.0;\n"), "{norm_src}");
+    assert!(norm_src.contains("include \"helper.inc\";"), "{norm_src}");
+
+    // 3. expand inlines helper.inc while keeping stdgates.inc, and passes check without helper.inc.
+    let exp = run_cli(&dir.path, &["expand", "bell3.qasm"]);
+    assert_eq!(exp.status.code(), Some(0), "{}", stderr_str(&exp));
+    let exp_src = stdout_str(&exp);
+    assert!(!exp_src.contains("helper.inc"), "{exp_src}");
+    assert!(exp_src.contains("gate prep a"), "{exp_src}");
+    let exp_check = run_cli_with_stdin(&dir.path, &["check", "--strict", "-"], exp_src.as_bytes());
+    assert_eq!(
+        exp_check.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&exp_check)
+    );
+
+    // 4. stats (text & json) with --inline and --basis u,cx.
+    let st = run_cli(
+        &dir.path,
+        &["stats", "--inline", "--format=json", "bell3.qasm"],
+    );
+    assert_eq!(st.status.code(), Some(0), "{}", stderr_str(&st));
+    let st_data = parse_json_stdout(&st).field("results").as_array()[0]
+        .field("data")
+        .clone();
+    assert_eq!(st_data.field("num_qubits").as_u64(), 2);
+    assert_eq!(st_data.field("num_clbits").as_u64(), 2);
+    assert_eq!(st_data.field("measure_count").as_u64(), 2);
+    assert_eq!(st_data.field("reset_count").as_u64(), 2);
+
+    // 5. sample (statevector & stabilizer) deterministic Bell distribution.
+    let smp = run_cli(
+        &dir.path,
+        &[
+            "sample",
+            "--shots=64",
+            "--seed=7",
+            "--method=stabilizer",
+            "--format=json",
+            "bell3.qasm",
+        ],
+    );
+    assert_eq!(smp.status.code(), Some(0), "{}", stderr_str(&smp));
+    let counts = parse_json_stdout(&smp).field("results").as_array()[0]
+        .field("data")
+        .field("counts")
+        .as_object()
+        .clone();
+    assert!(
+        counts.iter().all(|(k, _)| k == "00" || k == "11"),
+        "{counts:?}"
+    );
+
+    // 6. decompose QASM 3 -> QASM 3 (--basis u,cx) and QASM 3 -> QASM 2 (--target qasm2).
+    let dec3 = run_cli(&dir.path, &["decompose", "--basis=u,cx", "bell3.qasm"]);
+    assert_eq!(dec3.status.code(), Some(0), "{}", stderr_str(&dec3));
+    let dec3_src = stdout_str(&dec3);
+    assert!(dec3_src.starts_with("OPENQASM 3.0;\n"), "{dec3_src}");
+    let dec3_chk = run_cli_with_stdin(&dir.path, &["check", "--strict", "-"], dec3_src.as_bytes());
+    assert_eq!(dec3_chk.status.code(), Some(0), "{}", stderr_str(&dec3_chk));
+
+    let dec_to_2 = run_cli(
+        &dir.path,
+        &[
+            "decompose",
+            "--target=qasm2",
+            "--allow-phase-loss",
+            "bell3.qasm",
+        ],
+    );
+    assert_eq!(dec_to_2.status.code(), Some(0), "{}", stderr_str(&dec_to_2));
+    let dec2_src = stdout_str(&dec_to_2);
+    assert!(dec2_src.starts_with("OPENQASM 2.0;\n"), "{dec2_src}");
+    let dec2_chk = run_cli_with_stdin(&dir.path, &["check", "--strict", "-"], dec2_src.as_bytes());
+    assert_eq!(dec2_chk.status.code(), Some(0), "{}", stderr_str(&dec2_chk));
+
+    // 7. decompose QASM 2 -> QASM 3 (--target qasm3) adds explicit resets and runs in sample.
+    let dec_to_3 = run_cli(&dir.path, &["decompose", "--target=qasm3", "q2.qasm"]);
+    assert_eq!(dec_to_3.status.code(), Some(0), "{}", stderr_str(&dec_to_3));
+    let q3_from_2 = stdout_str(&dec_to_3);
+    assert!(q3_from_2.starts_with("OPENQASM 3.0;\n"), "{q3_from_2}");
+    let smp_from_2 = run_cli_with_stdin(
+        &dir.path,
+        &["sample", "--shots=4", "--seed=7", "-"],
+        q3_from_2.as_bytes(),
+    );
+    assert_eq!(
+        smp_from_2.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&smp_from_2)
+    );
+    assert!(
+        stdout_str(&smp_from_2).contains("  1: 4\n"),
+        "{}",
+        stdout_str(&smp_from_2)
+    );
+
+    // 8. Headerless QASM 3 requires `--lang qasm3`, and uninitialized qubit fails to_ir with Q3C002.
+    let uninit = run_cli_with_stdin(
+        &dir.path,
+        &["sample", "--lang=qasm3", "-"],
+        b"include \"stdgates.inc\";\nqubit q;\nx q;\n",
+    );
+    assert_eq!(uninit.status.code(), Some(1));
+    assert!(
+        stderr_str(&uninit).contains("Q3C002"),
+        "{}",
+        stderr_str(&uninit)
+    );
+
+    // 9. QASM 3 subroutine passes `check`, fails `sample` with Q3C001.
+    let sub_src = b"OPENQASM 3.0;\ndef f(int[32] x) -> int[32] { return x; }\n";
+    let sub_chk = run_cli_with_stdin(&dir.path, &["check", "-"], sub_src);
+    assert_eq!(sub_chk.status.code(), Some(0), "{}", stderr_str(&sub_chk));
+    let sub_smp = run_cli_with_stdin(&dir.path, &["sample", "-"], sub_src);
+    assert_eq!(sub_smp.status.code(), Some(1));
+    assert!(
+        stderr_str(&sub_smp).contains("Q3C001"),
+        "{}",
+        stderr_str(&sub_smp)
+    );
 }

@@ -1,20 +1,146 @@
-//! Shared QASM 2 analysis and IR lowering pipeline used by CLI commands.
+//! Shared OpenQASM 2 / OpenQASM 3 analysis and IR lowering pipeline used by CLI commands.
 
 use std::path::PathBuf;
 
-use qasmkit_common::{Diagnostic, SourceMap};
+use qasmkit_common::{Diagnostic, SourceMap, Version};
 use qasmkit_ir::{InlineBasis, InlineError, InlineOptions, StatsError, VerifiedIr, inline_gates};
 use qasmkit_qasm2::{
     AnalyzeOptions, EmitError, EmitOptions, ExpandOptions, FromIrError, FromIrOptions,
     FullAnalyzeOutput, ParseOptions, Qelib1, Qelib1Precedence, StdlibRecognition, ToIrError,
     ToIrOptions, UGateConvention, VerifiedProgram, analyze_with_root_id,
 };
+use qasmkit_qasm3 as qasm3;
 use qasmkit_sim::{ResourceLimits as SimResourceLimits, SimError};
 
 use crate::error::{ExitStatus, is_frontend_budget_code};
 use crate::include::{DiskIncludeResolver, IncludeSearchDir};
 use crate::input::{DEFAULT_MAX_ROOT_BYTES, LoadedInput};
 use crate::output::DEFAULT_MAX_OUTPUT_BYTES;
+
+/// Input language selection mapped from `--lang`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LanguageChoice {
+    /// Detect from the `OPENQASM` header (major 3 selects OpenQASM 3; otherwise OpenQASM 2).
+    #[default]
+    Auto,
+    /// Force OpenQASM 2.0 frontend.
+    Qasm2,
+    /// Force OpenQASM 3.x frontend.
+    Qasm3,
+}
+
+/// Concrete frontend language resolved for one input.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedLanguage {
+    /// OpenQASM 2.0 frontend.
+    Qasm2,
+    /// OpenQASM 3.0 / 3.1 frontend.
+    Qasm3,
+}
+
+impl LanguageChoice {
+    /// Resolves this selection against the leading header of `source`.
+    pub fn resolve(self, source: &str) -> ResolvedLanguage {
+        match self {
+            Self::Auto => detect_source_language(source),
+            Self::Qasm2 => ResolvedLanguage::Qasm2,
+            Self::Qasm3 => ResolvedLanguage::Qasm3,
+        }
+    }
+}
+
+/// Target emission language for `qasmkit decompose --target`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TargetChoice {
+    /// Emit in the same language as the input (default).
+    #[default]
+    Auto,
+    /// Emit OpenQASM 2.0.
+    Qasm2,
+    /// Emit OpenQASM 3.0 / 3.1.
+    Qasm3,
+}
+
+impl TargetChoice {
+    /// Resolves this target selection against the input's resolved language.
+    pub const fn resolve(self, input_lang: ResolvedLanguage) -> ResolvedLanguage {
+        match self {
+            Self::Auto => input_lang,
+            Self::Qasm2 => ResolvedLanguage::Qasm2,
+            Self::Qasm3 => ResolvedLanguage::Qasm3,
+        }
+    }
+}
+
+/// Inspects only the leading header of `source` (skipping UTF-8 BOM, whitespace,
+/// and `//` / `/* ... */` comments) to choose between OpenQASM 2 and OpenQASM 3.
+///
+/// Missing headers and non-3.x headers fall back to [`ResolvedLanguage::Qasm2`].
+pub fn detect_source_language(source: &str) -> ResolvedLanguage {
+    let bytes = source.as_bytes();
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let Some(next) = skip_ws_and_comments(bytes, i) else {
+        return ResolvedLanguage::Qasm2;
+    };
+    i = next;
+    let kw = b"OPENQASM";
+    if !bytes[i..].starts_with(kw) {
+        return ResolvedLanguage::Qasm2;
+    }
+    i += kw.len();
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return ResolvedLanguage::Qasm2;
+    }
+    let Some(ver_start) = skip_ws_and_comments(bytes, i) else {
+        return ResolvedLanguage::Qasm2;
+    };
+    if bytes.get(ver_start) == Some(&b'3')
+        && !bytes.get(ver_start + 1).is_some_and(u8::is_ascii_digit)
+    {
+        ResolvedLanguage::Qasm3
+    } else {
+        ResolvedLanguage::Qasm2
+    }
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        return Some(i);
+    }
+}
 
 /// OpenQASM 2 compatibility preset selected via `--strict` or `--relaxed`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -112,16 +238,18 @@ impl StatsMode {
 /// Shared frontend options accepted by analysis-backed commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrontendOptions {
+    /// `--lang` selection (`auto`, `qasm2`, or `qasm3`).
+    pub lang: LanguageChoice,
     /// `--strict` vs `--relaxed` preset.
     pub preset: CompatPreset,
-    /// Embedded `qelib1.inc` variant.
+    /// Embedded `qelib1.inc` variant (OpenQASM 2 only).
     pub qelib1: Qelib1Choice,
     /// Explicit `-I` / `--include-dir` search paths in CLI order.
     pub include_dirs: Vec<PathBuf>,
 }
 
 impl FrontendOptions {
-    /// Builds [`AnalyzeOptions`] honoring the CLI preset, `qelib1` choice,
+    /// Builds OpenQASM 2 [`AnalyzeOptions`] honoring the CLI preset, `qelib1` choice,
     /// `BuiltinFirst` precedence, and configured include byte budget.
     pub fn build_analyze_options(&self, max_resolved_bytes: usize) -> AnalyzeOptions {
         let mut opts = match self.preset {
@@ -132,6 +260,31 @@ impl FrontendOptions {
         opts.qelib1_precedence = Qelib1Precedence::BuiltinFirst;
         opts.expand.max_resolved_bytes = max_resolved_bytes;
         opts
+    }
+
+    /// Builds OpenQASM 3 [`qasm3::ParseOptions`] honoring `--strict` and root byte limit.
+    pub fn build_qasm3_parse_options(&self, max_root_bytes: usize) -> qasm3::ParseOptions {
+        qasm3::ParseOptions {
+            require_header: matches!(self.preset, CompatPreset::Strict),
+            max_bytes: max_root_bytes,
+            ..Default::default()
+        }
+    }
+
+    /// Builds OpenQASM 3 [`qasm3::AnalyzeOptions`] honoring `--strict`, `BuiltinFirst`
+    /// `stdgates.inc`, and configured byte budgets.
+    pub fn build_qasm3_analyze_options(
+        &self,
+        max_root_bytes: usize,
+        max_resolved_bytes: usize,
+    ) -> qasm3::AnalyzeOptions {
+        qasm3::AnalyzeOptions {
+            parse: self.build_qasm3_parse_options(max_root_bytes),
+            stdlib: qasm3::StdlibPolicy::BuiltinFirst,
+            max_unique_bytes: max_resolved_bytes,
+            max_expanded_bytes: max_resolved_bytes,
+            ..Default::default()
+        }
     }
 }
 
@@ -202,37 +355,105 @@ impl RuntimeLimits {
     }
 }
 
+/// Frontend-specific analysis output retaining `SourceMap`, diagnostics, and verification proof.
+pub enum AnalyzedProgram {
+    /// OpenQASM 2.0 analysis output.
+    Qasm2(Box<FullAnalyzeOutput>),
+    /// OpenQASM 3.x analysis output.
+    Qasm3(Box<qasm3::FullAnalyzeOutput>),
+}
+
+impl AnalyzedProgram {
+    /// Returns the resolved language of this analysis output.
+    pub const fn language(&self) -> ResolvedLanguage {
+        match self {
+            Self::Qasm2(_) => ResolvedLanguage::Qasm2,
+            Self::Qasm3(_) => ResolvedLanguage::Qasm3,
+        }
+    }
+
+    /// Returns all diagnostics emitted during lexing, parsing, include expansion, and verification.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        match self {
+            Self::Qasm2(out) => out.diagnostics(),
+            Self::Qasm3(out) => &out.diagnostics,
+        }
+    }
+
+    /// Returns the `SourceMap` associated with this analysis output.
+    pub fn sources(&self) -> &SourceMap {
+        match self {
+            Self::Qasm2(out) => out.sources(),
+            Self::Qasm3(out) => &out.expansion().sources,
+        }
+    }
+
+    /// Returns `true` when analysis completed without any errors.
+    pub fn is_verified(&self) -> bool {
+        match self {
+            Self::Qasm2(out) => out.verified().is_some(),
+            Self::Qasm3(out) => out.verified().is_some(),
+        }
+    }
+
+    /// Returns the OpenQASM 3 root version (3.0 or 3.1) when available.
+    pub fn qasm3_version(&self) -> Option<Version> {
+        match self {
+            Self::Qasm2(_) => None,
+            Self::Qasm3(out) => out.expansion().files.first().map(|f| f.program.version),
+        }
+    }
+}
+
 /// Result of analyzing one root input with an isolated [`DiskIncludeResolver`].
 pub struct AnalyzedInput {
     /// Human-facing input name (user path or `<stdin>`).
     pub display_name: String,
     /// Full frontend output retaining `SourceMap`, diagnostics, and verification proof.
-    pub output: FullAnalyzeOutput,
+    pub output: AnalyzedProgram,
     /// Whether the CLI disk resolver itself aborted due to remaining-byte budget exhaustion.
     pub resolver_budget_exceeded: bool,
 }
 
-/// Runs the OpenQASM 2 analysis pipeline on `input` with an isolated disk resolver.
+/// Runs the OpenQASM 2 or OpenQASM 3 analysis pipeline on `input` with an isolated disk resolver.
 pub fn analyze_input(
     input: &LoadedInput,
     search_dirs: &[IncludeSearchDir],
-    options: &AnalyzeOptions,
+    frontend: &FrontendOptions,
+    limits: &RuntimeLimits,
 ) -> AnalyzedInput {
+    let lang = frontend.lang.resolve(&input.source);
     let resolver = DiskIncludeResolver::new(
         &input.root_id,
         input.root_canonical_dir.as_ref(),
         input.root_display_dir.as_deref(),
         search_dirs,
-        options.expand.max_resolved_bytes,
+        limits.max_resolved_bytes,
     );
 
-    let output = analyze_with_root_id(
-        &input.root_id,
-        &input.display_name,
-        &input.source,
-        &resolver,
-        options,
-    );
+    let output = match lang {
+        ResolvedLanguage::Qasm2 => {
+            let options = frontend.build_analyze_options(limits.max_resolved_bytes);
+            AnalyzedProgram::Qasm2(Box::new(analyze_with_root_id(
+                &input.root_id,
+                &input.display_name,
+                &input.source,
+                &resolver,
+                &options,
+            )))
+        }
+        ResolvedLanguage::Qasm3 => {
+            let options = frontend
+                .build_qasm3_analyze_options(limits.max_root_bytes, limits.max_resolved_bytes);
+            AnalyzedProgram::Qasm3(Box::new(qasm3::analyze_with_id(
+                &input.root_id,
+                &input.display_name,
+                &input.source,
+                &resolver,
+                &options,
+            )))
+        }
+    };
 
     AnalyzedInput {
         display_name: input.display_name.clone(),
@@ -258,7 +479,7 @@ pub fn classify_analysis(analyzed: &AnalyzedInput, deny_warnings: bool) -> ExitS
     {
         return ExitStatus::ResourceLimit;
     }
-    if analyzed.output.verified().is_none() {
+    if !analyzed.output.is_verified() {
         return ExitStatus::Processing;
     }
     if deny_warnings && analyzed.output.diagnostics().iter().any(|d| d.is_warning()) {
@@ -274,6 +495,68 @@ pub fn lower_to_ir(program: &VerifiedProgram) -> Result<VerifiedIr, ToIrError> {
     options.u_convention = UGateConvention::Qiskit;
     options.recognize_stdlib = StdlibRecognition::VerifiedQelib1;
     program.to_ir(&options)
+}
+
+/// Lowers a verified OpenQASM 2 or OpenQASM 3 analysis output to verified IR,
+/// returning renderable diagnostics and the classified exit status on failure.
+pub fn lower_analyzed_to_ir(
+    analyzed: &AnalyzedInput,
+) -> Result<VerifiedIr, (Vec<Diagnostic>, ExitStatus)> {
+    match &analyzed.output {
+        AnalyzedProgram::Qasm2(out) => {
+            let Some(verified) = out.verified() else {
+                return Err((Vec::new(), classify_analysis(analyzed, false)));
+            };
+            lower_to_ir(verified).map_err(|err| {
+                let mut diags = err.to_diagnostics();
+                if diags.is_empty() {
+                    diags.push(Diagnostic::error(err.to_string()));
+                }
+                (diags, classify_to_ir_error(&err))
+            })
+        }
+        AnalyzedProgram::Qasm3(out) => {
+            let Some(verified) = out.verified() else {
+                return Err((Vec::new(), classify_analysis(analyzed, false)));
+            };
+            qasm3::to_ir(verified).map_err(|diag| {
+                let status = classify_qasm3_diagnostic(&diag);
+                (vec![diag], status)
+            })
+        }
+    }
+}
+
+/// Maps a single OpenQASM 3 diagnostic to exit code `4` (`Q3R001`) or `1` (processing error).
+pub fn classify_qasm3_diagnostic(diag: &Diagnostic) -> ExitStatus {
+    if diag.code.as_deref().is_some_and(is_frontend_budget_code) {
+        ExitStatus::ResourceLimit
+    } else {
+        ExitStatus::Processing
+    }
+}
+
+/// Maps [`qasm3::EmitError`] to exit code `4` (budget exceeded) or `1` (processing error).
+pub fn classify_qasm3_emit_error(err: &qasm3::EmitError) -> ExitStatus {
+    if err.is_budget_error() {
+        ExitStatus::ResourceLimit
+    } else {
+        ExitStatus::Processing
+    }
+}
+
+/// Adapts a [`qasm3::EmitError`] into a renderable [`Diagnostic`].
+pub fn qasm3_emit_error_to_diagnostic(err: &qasm3::EmitError, sources: &SourceMap) -> Diagnostic {
+    let msg = err.to_string();
+    let mut diag = Diagnostic::error(msg.clone()).with_code(if err.is_budget_error() {
+        "Q3R001"
+    } else {
+        "Q3E001"
+    });
+    if !err.span.source.is_synthetic() && sources.get(err.span.source).is_some() {
+        diag = diag.with_primary_label(err.span, msg);
+    }
+    diag
 }
 
 /// Runs [`inline_gates`] using the shared CLI inlining configuration and budgets.
@@ -600,6 +883,50 @@ mod tests {
                 .notes
                 .iter()
                 .any(|n| n.contains("--allow-phase-loss"))
+        );
+    }
+
+    #[test]
+    fn detect_source_language_inspects_leading_header_only() {
+        assert_eq!(
+            detect_source_language("OPENQASM 3.0;\nqubit q;\n"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("OPENQASM 3.1;\nqubit q;\n"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("\u{feff}// comment\n/* block */ OPENQASM 3;\n"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("OPENQASM 3.2;\n"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("OPENQASM 2.0;\nqreg q[1];\n"),
+            ResolvedLanguage::Qasm2
+        );
+        assert_eq!(
+            detect_source_language("qreg q[1];\n"),
+            ResolvedLanguage::Qasm2
+        );
+        assert_eq!(
+            detect_source_language("qubit q;\n"),
+            ResolvedLanguage::Qasm2
+        );
+        assert_eq!(
+            detect_source_language("OPENQASM 30;\n"),
+            ResolvedLanguage::Qasm2
+        );
+        assert_eq!(
+            detect_source_language("OPENQASM3 3.0;\n"),
+            ResolvedLanguage::Qasm2
+        );
+        assert_eq!(
+            detect_source_language("/* unterminated OPENQASM 3.0;"),
+            ResolvedLanguage::Qasm2
         );
     }
 }

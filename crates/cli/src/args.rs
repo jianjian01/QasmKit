@@ -7,7 +7,8 @@ use crate::error::UsageError;
 use crate::input::InputSpec;
 use crate::output::{ColorMode, OutputArgs, OutputFormat, OutputTarget};
 use crate::pipeline::{
-    BasisChoice, CompatPreset, FrontendOptions, InlineMode, Qelib1Choice, StatsMode,
+    BasisChoice, CompatPreset, FrontendOptions, InlineMode, LanguageChoice, Qelib1Choice,
+    StatsMode, TargetChoice,
 };
 
 /// Package version baked into the binary at build time.
@@ -117,7 +118,9 @@ pub struct SampleArgs {
 /// Validated arguments for `qasmkit normalize`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizeArgs {
-    /// OpenQASM 2 parser compatibility preset (`--strict` vs `--relaxed`).
+    /// Input language selection (`--lang auto|qasm2|qasm3`).
+    pub lang: LanguageChoice,
+    /// OpenQASM parser compatibility preset (`--strict` vs `--relaxed`).
     pub preset: CompatPreset,
     /// Diagnostic color policy for stderr.
     pub color: ColorMode,
@@ -147,6 +150,8 @@ pub struct DecomposeArgs {
     pub common: CommonArgs,
     /// Target inlining or basis decomposition mode (default `--inline-only`).
     pub mode: InlineMode,
+    /// Target output language (`--target auto|qasm2|qasm3`).
+    pub target: TargetChoice,
     /// Explicitly opt into dropping unrepresentable uncontrolled global phase (`LQ2W001`).
     pub allow_phase_loss: bool,
     /// Output destination (`stdout` or protected file path).
@@ -162,17 +167,17 @@ pub enum Command {
     Help(Option<HelpTopic>),
     /// Print version string to stdout and exit `0`.
     Version,
-    /// Validate one or more OpenQASM 2.0 files and their included dependencies.
+    /// Validate one or more OpenQASM 2/3 files and their included dependencies.
     Check(CheckArgs),
     /// Analyze static circuit statistics and logical depth for one input.
     Stats(StatsArgs),
     /// Run ideal CPU sampling for one input.
     Sample(SampleArgs),
-    /// Normalize a single OpenQASM 2.0 root file while preserving `include` directives.
+    /// Normalize a single OpenQASM 2/3 root file while preserving `include` directives.
     Normalize(NormalizeArgs),
-    /// Expand includes and emit self-contained canonical OpenQASM 2.0 source.
+    /// Expand includes and emit self-contained canonical OpenQASM 2/3 source.
     Expand(ExpandArgs),
-    /// Inline composite gates or decompose into a target basis and emit OpenQASM 2.0 source.
+    /// Inline composite gates, decompose into a target basis, or convert between versions.
     Decompose(DecomposeArgs),
 }
 
@@ -188,17 +193,17 @@ pub fn top_level_help() -> String {
     format!(
         "\
 qasmkit {VERSION}
-Command-line tool for OpenQASM 2.0 circuits
+Command-line tool for OpenQASM 2 and 3 circuits
 
 {USAGE}
 
 Commands:
-  check      Validate OpenQASM 2.0 files and included dependencies
+  check      Validate OpenQASM 2/3 files and included dependencies
   stats      Report circuit registers, gate counts, operations, and logical depth
   sample     Run ideal CPU sampling and report classical bitstring counts
-  normalize  Normalize a root OpenQASM 2.0 file while preserving include directives
-  expand     Expand includes into self-contained canonical OpenQASM 2.0 source
-  decompose  Inline composite gates or decompose into a target basis
+  normalize  Normalize a root OpenQASM 2/3 file while preserving include directives
+  expand     Expand includes into self-contained canonical OpenQASM 2/3 source
+  decompose  Inline composite gates, decompose to a basis, or convert between versions
 
 Options:
   -h, --help     Print help information
@@ -216,16 +221,17 @@ pub fn subcommand_help(topic: HelpTopic) -> String {
 Usage:
   qasmkit check [OPTIONS] <INPUT>...
 
-Validate one or more OpenQASM 2.0 files and their included dependencies.
+Validate one or more OpenQASM 2/3 files and their included dependencies.
 
 Arguments:
-  <INPUT>...  OpenQASM 2.0 file path(s), or `-` to read standard input (at most once)
+  <INPUT>...  OpenQASM 2/3 file path(s), or `-` to read standard input (at most once)
 
 Options:
-      --strict                     Use strict OpenQASM 2.0 preset
-      --relaxed                    Use relaxed OpenQASM 2.0 preset (default)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset (requires version header)
+      --relaxed                    Use relaxed OpenQASM preset (default)
   -I, --include-dir <DIR>          Add an include search directory (repeatable)
-      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset (default: spec)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
       --deny-warnings              Fail with exit code 1 when warnings are emitted
       --format <text|json>         Select output format (default: text)
       --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
@@ -240,16 +246,17 @@ Usage:
 Report circuit registers, gate counts, operations, and logical depth.
 
 Arguments:
-  <INPUT>  OpenQASM 2.0 file path, or `-` to read standard input
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
 
 Options:
       --inline                     Inline composite gates before counting (keeps standard and opaque gates)
       --basis <u,cx>               Decompose into the universal {U, CX, GPhase} basis (rejects opaque gates)
       --format <text|json>         Select output format (default: text)
-      --strict                     Use strict OpenQASM 2.0 preset
-      --relaxed                    Use relaxed OpenQASM 2.0 preset (default)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
   -I, --include-dir <DIR>          Add an include search directory (repeatable)
-      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset (default: spec)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
   -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
   -f, --force                      Allow `-o` to overwrite an existing regular file
       --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
@@ -264,17 +271,18 @@ Usage:
 Run ideal CPU sampling and report classical bitstring counts and metadata.
 
 Arguments:
-  <INPUT>  OpenQASM 2.0 file path, or `-` to read standard input
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
 
 Options:
   -s, --shots <N>                       Positive number of shots to draw (default: 1024)
       --seed <N>                        Root RNG seed as unsigned decimal u64 (default: 0)
       --method <statevector|stabilizer> Select simulation backend (default: statevector)
       --format <text|json>              Select output format (default: text)
-      --strict                          Use strict OpenQASM 2.0 preset
-      --relaxed                         Use relaxed OpenQASM 2.0 preset (default)
+      --lang <auto|qasm2|qasm3>         Select input language (default: auto)
+      --strict                          Use strict OpenQASM preset
+      --relaxed                         Use relaxed OpenQASM preset (default)
   -I, --include-dir <DIR>               Add an include search directory (repeatable)
-      --qelib1 <spec|qiskit|none>       Select embedded qelib1.inc preset (default: spec)
+      --qelib1 <spec|qiskit|none>       Select embedded qelib1.inc preset for QASM 2 (default: spec)
   -o, --output <PATH>                   Write output to PATH instead of stdout (`-` for stdout)
   -f, --force                           Allow `-o` to overwrite an existing regular file
       --color <auto|always|never>       Control ANSI colors on stderr (default: auto)
@@ -286,14 +294,15 @@ Options:
 Usage:
   qasmkit normalize [OPTIONS] <INPUT>
 
-Normalize a root OpenQASM 2.0 file while preserving include directives.
+Normalize a root OpenQASM 2/3 file while preserving include directives.
 
 Arguments:
-  <INPUT>  OpenQASM 2.0 file path, or `-` to read standard input
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
 
 Options:
-      --strict                     Use strict OpenQASM 2.0 preset
-      --relaxed                    Use relaxed OpenQASM 2.0 preset (default)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
   -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
   -f, --force                      Allow `-o` to overwrite an existing regular file
       --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
@@ -305,16 +314,17 @@ Options:
 Usage:
   qasmkit expand [OPTIONS] <INPUT>
 
-Expand includes and emit self-contained canonical OpenQASM 2.0 source.
+Expand includes and emit self-contained canonical OpenQASM 2/3 source.
 
 Arguments:
-  <INPUT>  OpenQASM 2.0 file path, or `-` to read standard input
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
 
 Options:
-      --strict                     Use strict OpenQASM 2.0 preset
-      --relaxed                    Use relaxed OpenQASM 2.0 preset (default)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
   -I, --include-dir <DIR>          Add an include search directory (repeatable)
-      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset (default: spec)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
   -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
   -f, --force                      Allow `-o` to overwrite an existing regular file
       --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
@@ -326,19 +336,21 @@ Options:
 Usage:
   qasmkit decompose [OPTIONS] <INPUT>
 
-Inline composite gates or decompose into a target basis and emit OpenQASM 2.0 source.
+Inline composite gates, decompose into a target basis, or convert between OpenQASM 2/3.
 
 Arguments:
-  <INPUT>  OpenQASM 2.0 file path, or `-` to read standard input
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
 
 Options:
       --inline-only                Inline composite gates while keeping standard and opaque gates (default)
       --basis <u,cx>               Decompose into the universal {U, CX} basis (rejects opaque gates)
-      --allow-phase-loss           Drop unrepresentable uncontrolled global phase (emits LQ2W001 warnings)
-      --strict                     Use strict OpenQASM 2.0 preset
-      --relaxed                    Use relaxed OpenQASM 2.0 preset (default)
+      --target <auto|qasm2|qasm3>  Select output language (default: auto, matches input)
+      --allow-phase-loss           Drop unrepresentable uncontrolled global phase for QASM 2 (LQ2W001)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
   -I, --include-dir <DIR>          Add an include search directory (repeatable)
-      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset (default: spec)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
   -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
   -f, --force                      Allow `-o` to overwrite an existing regular file
       --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
@@ -517,12 +529,15 @@ struct SubcommandSpec {
     allow_decompose_inline_only: bool,
     allow_basis: bool,
     allow_phase_loss: bool,
+    allow_target: bool,
 }
 
 #[derive(Default)]
 struct SubcommandState {
     help: bool,
     seen_other_option: bool,
+    lang: Option<LanguageChoice>,
+    target: Option<TargetChoice>,
     preset: Option<CompatPreset>,
     qelib1: Option<Qelib1Choice>,
     color: Option<ColorMode>,
@@ -546,6 +561,7 @@ struct SubcommandState {
 struct ParsedSubcommand {
     help: bool,
     common: CommonArgs,
+    target: TargetChoice,
     deny_warnings: bool,
     format: OutputFormat,
     output: OutputArgs,
@@ -576,6 +592,7 @@ where
             allow_decompose_inline_only: false,
             allow_basis: false,
             allow_phase_loss: false,
+            allow_target: false,
         },
     )?;
     if parsed.help {
@@ -607,6 +624,7 @@ where
             allow_decompose_inline_only: false,
             allow_basis: true,
             allow_phase_loss: false,
+            allow_target: false,
         },
     )?;
     if parsed.help {
@@ -650,6 +668,7 @@ where
             allow_decompose_inline_only: false,
             allow_basis: false,
             allow_phase_loss: false,
+            allow_target: false,
         },
     )?;
     if parsed.help {
@@ -685,6 +704,7 @@ where
             allow_decompose_inline_only: false,
             allow_basis: false,
             allow_phase_loss: false,
+            allow_target: false,
         },
     )?;
     if parsed.help {
@@ -692,6 +712,7 @@ where
     }
     let input = take_single_input(parsed.inputs, "normalize")?;
     Ok(Command::Normalize(NormalizeArgs {
+        lang: parsed.common.frontend.lang,
         preset: parsed.common.frontend.preset,
         color: parsed.common.color,
         quiet: parsed.common.quiet,
@@ -718,6 +739,7 @@ where
             allow_decompose_inline_only: false,
             allow_basis: false,
             allow_phase_loss: false,
+            allow_target: false,
         },
     )?;
     if parsed.help {
@@ -749,6 +771,7 @@ where
             allow_decompose_inline_only: true,
             allow_basis: true,
             allow_phase_loss: true,
+            allow_target: true,
         },
     )?;
     if parsed.help {
@@ -762,6 +785,7 @@ where
     Ok(Command::Decompose(DecomposeArgs {
         common: parsed.common,
         mode,
+        target: parsed.target,
         allow_phase_loss: parsed.allow_phase_loss,
         output: parsed.output,
         input,
@@ -831,6 +855,7 @@ where
         return Ok(ParsedSubcommand {
             help: true,
             common: CommonArgs::default(),
+            target: TargetChoice::default(),
             deny_warnings: false,
             format: OutputFormat::default(),
             output: OutputArgs::default(),
@@ -878,6 +903,7 @@ where
         help: false,
         common: CommonArgs {
             frontend: FrontendOptions {
+                lang: state.lang.unwrap_or_default(),
                 preset: state.preset.unwrap_or_default(),
                 qelib1: state.qelib1.unwrap_or_default(),
                 include_dirs: state.include_dirs,
@@ -885,6 +911,7 @@ where
             color: state.color.unwrap_or_default(),
             quiet: state.quiet,
         },
+        target: state.target.unwrap_or_default(),
         deny_warnings: state.deny_warnings,
         format: state.format.unwrap_or_default(),
         output: OutputArgs {
@@ -916,6 +943,29 @@ where
         "--help" => {
             reject_attached_value("--help", attached_val.as_deref())?;
             set_subcommand_help(&mut state.help, state.seen_other_option)
+        }
+        "--lang" => {
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.lang.is_some() {
+                return Err(UsageError::message(
+                    "option `--lang` cannot be specified more than once",
+                ));
+            }
+            let val = take_option_value("--lang", attached_val, iter)?;
+            state.lang = Some(parse_lang_value(&val)?);
+            Ok(())
+        }
+        "--target" => {
+            require_supported(spec.allow_target, "--target", spec.name)?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.target.is_some() {
+                return Err(UsageError::message(
+                    "option `--target` cannot be specified more than once",
+                ));
+            }
+            let val = take_option_value("--target", attached_val, iter)?;
+            state.target = Some(parse_target_value(&val)?);
+            Ok(())
         }
         "--strict" => {
             reject_attached_value("--strict", attached_val.as_deref())?;
@@ -1377,6 +1427,30 @@ fn parse_method_value(val: &OsStr) -> Result<SampleMethod, UsageError> {
     }
 }
 
+fn parse_lang_value(val: &OsStr) -> Result<LanguageChoice, UsageError> {
+    match val.to_str() {
+        Some("auto") => Ok(LanguageChoice::Auto),
+        Some("qasm2") => Ok(LanguageChoice::Qasm2),
+        Some("qasm3") => Ok(LanguageChoice::Qasm3),
+        _ => Err(UsageError::message(format!(
+            "invalid value `{}` for `--lang`: expected `auto`, `qasm2`, or `qasm3`",
+            format_arg(val)
+        ))),
+    }
+}
+
+fn parse_target_value(val: &OsStr) -> Result<TargetChoice, UsageError> {
+    match val.to_str() {
+        Some("auto") => Ok(TargetChoice::Auto),
+        Some("qasm2") => Ok(TargetChoice::Qasm2),
+        Some("qasm3") => Ok(TargetChoice::Qasm3),
+        _ => Err(UsageError::message(format!(
+            "invalid value `{}` for `--target`: expected `auto`, `qasm2`, or `qasm3`",
+            format_arg(val)
+        ))),
+    }
+}
+
 fn reject_attached_value(opt: &str, val: Option<&OsStr>) -> Result<(), UsageError> {
     if val.is_some() {
         return Err(UsageError::message(format!(
@@ -1549,6 +1623,7 @@ mod tests {
             Ok(Command::Check(CheckArgs {
                 common: CommonArgs {
                     frontend: FrontendOptions {
+                        lang: LanguageChoice::Auto,
                         preset: CompatPreset::Strict,
                         qelib1: Qelib1Choice::Qiskit,
                         include_dirs: vec![
@@ -1584,6 +1659,7 @@ mod tests {
             Ok(Command::Stats(StatsArgs {
                 common: CommonArgs {
                     frontend: FrontendOptions {
+                        lang: LanguageChoice::Auto,
                         preset: CompatPreset::Relaxed,
                         qelib1: Qelib1Choice::None,
                         include_dirs: Vec::new(),
@@ -1682,6 +1758,7 @@ mod tests {
                 "in.qasm",
             ]),
             Ok(Command::Normalize(NormalizeArgs {
+                lang: LanguageChoice::Auto,
                 preset: CompatPreset::Strict,
                 color: ColorMode::Never,
                 quiet: true,
@@ -1706,6 +1783,7 @@ mod tests {
             Ok(Command::Expand(ExpandArgs {
                 common: CommonArgs {
                     frontend: FrontendOptions {
+                        lang: LanguageChoice::Auto,
                         preset: CompatPreset::Relaxed,
                         qelib1: Qelib1Choice::Qiskit,
                         include_dirs: vec![PathBuf::from("gates")],
@@ -1726,6 +1804,7 @@ mod tests {
             Ok(Command::Decompose(DecomposeArgs {
                 common: CommonArgs::default(),
                 mode: InlineMode::InlineOnly,
+                target: TargetChoice::Auto,
                 allow_phase_loss: false,
                 output: OutputArgs::default(),
                 input: InputSpec::File(PathBuf::from("in.qasm")),
@@ -1750,6 +1829,7 @@ mod tests {
                     quiet: false,
                 },
                 mode: InlineMode::InlineOnly,
+                target: TargetChoice::Auto,
                 allow_phase_loss: true,
                 output: OutputArgs::default(),
                 input: InputSpec::Stdin,
@@ -1768,11 +1848,30 @@ mod tests {
             Ok(Command::Decompose(DecomposeArgs {
                 common: CommonArgs::default(),
                 mode: InlineMode::Basis(BasisChoice::UCx),
+                target: TargetChoice::Auto,
                 allow_phase_loss: false,
                 output: OutputArgs {
                     target: OutputTarget::File(PathBuf::from("basis.qasm")),
                     force: true,
                 },
+                input: InputSpec::File(PathBuf::from("in.qasm")),
+            }))
+        );
+
+        assert_eq!(
+            parse(&["decompose", "--lang=qasm2", "--target", "qasm3", "in.qasm"]),
+            Ok(Command::Decompose(DecomposeArgs {
+                common: CommonArgs {
+                    frontend: FrontendOptions {
+                        lang: LanguageChoice::Qasm2,
+                        ..FrontendOptions::default()
+                    },
+                    ..CommonArgs::default()
+                },
+                mode: InlineMode::InlineOnly,
+                target: TargetChoice::Qasm3,
+                allow_phase_loss: false,
+                output: OutputArgs::default(),
                 input: InputSpec::File(PathBuf::from("in.qasm")),
             }))
         );
