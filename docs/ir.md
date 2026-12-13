@@ -10,7 +10,7 @@
 
 直接使用子 crate 时，对应路径为 `qasmkit_ir`；`Span` 等共享类型来自 `qasmkit_common`。IR crate 仅依赖 `qasmkit-common`，不依赖任何语言前端。
 
-> 本文描述当前代码已接通的 M4 能力。当前公开 IR 的量子操作数是静态位，结构化控制流为 `If`；动态量子寻址、循环、例程、一般经典赋值和计时模型留待后续阶段。
+> 本文描述当前公开 IR 的能力边界：量子操作数为静态位，结构化控制流为 `If`；动态量子寻址、循环、例程、一般经典赋值和计时模型留待后续阶段。
 
 ---
 
@@ -328,7 +328,7 @@ assert_eq!(flat.block(flat.entry()).unwrap().ops.len(), 2);
 | `IrProgram::verify` | 校验后复制整个程序 | `VerifiedIr` | `Vec<IrError>` |
 | `IrProgram::into_verified` | 消费原程序，避免复制 | `VerifiedIr` | `(原 IrProgram, Vec<IrError>)` |
 
-大程序优先使用 `into_verified`。`VerifiedIr::into_program` 可取回可编辑表；每次编辑后都要重新校验，因为缓存的能力摘要只属于原快照。
+大程序优先使用 `into_verified`。`VerifiedIr::into_program` 可取回可编辑表；每次编辑后都要重新校验，因为缓存的能力摘要只属于原快照。需要可失败深拷贝（避免分配失败直接中止进程）时，可使用 `IrProgram::try_clone` 和 `VerifiedIr::try_clone`。
 
 `VerifyOptions` 默认值：
 
@@ -500,6 +500,7 @@ match program.into_verified(&VerifyOptions::default()) {
 
 ## 相关文档
 
+- [CPU 仿真、采样与参数扫描](./sim.md)
 - [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)
 - [QASM 2 读取与分析](./qasm2/analyzing-circuits.md)
 - [标准门、修饰符与完整矩阵约定](../crates/ir/src/gate.rs)

@@ -13,7 +13,7 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 
 小步改动优先跑单包，完成任务前跑全量检查：
 
-- 单包测试：`cargo test -p <crate>`（`qasmkit` / `qasmkit-common` / `qasmkit-ir` / `qasmkit-qasm2` / `qasmkit-qasm3`）
+- 单包测试：`cargo test -p <crate>`（`qasmkit` / `qasmkit-common` / `qasmkit-ir` / `qasmkit-sim` / `qasmkit-qasm2` / `qasmkit-qasm3`）
 - 全量测试：`cargo test --workspace`
 - 静态检查：`cargo clippy --workspace --all-targets`
 - 格式检查：`cargo fmt --all -- --check`（自动格式化：`cargo fmt --all`）
@@ -23,18 +23,19 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 根目录 `src/lib.rs` 是对外门面库（facade crate），保留为 library，不要改为可执行程序或纯 virtual workspace。
 
 - `qasmkit-common`：仅放 QASM 2 与 QASM 3 确定共享的基础原语（源码定位、诊断、版本表示、任意宽无符号整数、`include` 抽象）。**禁止**放入任一版本专属的 Token、AST、符号表或语义逻辑。
-- `qasmkit-ir`：语言无关的中间表示、构造、校验、分析与变换。仅依赖 `qasmkit-common`，禁止依赖具体语言前端。
-- `qasmkit-qasm2`：独立的 OpenQASM 2.0 前端，负责解析、语义分析、源码生成和与 IR 的双向转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm3`。
-- `qasmkit-qasm3`：独立的 OpenQASM 3.x 前端，负责本语言的前端处理和与 IR 的转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm2`。
-- `qasmkit`（根 crate）：统一导出子 crate，承载跨语言工作流编排。具体语言的解析、语义、生成和 IR 转换由相应前端实现。
+- `qasmkit-ir`：语言无关的中间表示、构造、校验、分析与变换。仅依赖 `qasmkit-common`，禁止依赖具体语言前端或仿真器。
+- `qasmkit-sim`：独立的纯 Rust CPU 仿真库（态向量演化、Pauli 期望值、静态/动态采样与 Clifford 稳定子采样）。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖具体语言前端；不由根 crate `qasmkit` 重导出（根 crate 仅可在 `[dev-dependencies]` 中用于跨 crate 集成测试）。
+- `qasmkit-qasm2`：独立的 OpenQASM 2.0 前端，负责解析、语义分析、源码生成和与 IR 的双向转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm3` 或 `qasmkit-sim`。
+- `qasmkit-qasm3`：独立的 OpenQASM 3.x 前端，负责本语言的前端处理和与 IR 的转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm2` 或 `qasmkit-sim`。
+- `qasmkit`（根 crate）：统一导出核心子 crate（`common` / `ir` / `qasm2` / `qasm3`），承载跨语言工作流编排。具体语言的解析、语义、生成、IR 转换与仿真由相应子 crate 实现。
 - 各 crate 显式声明直接使用的依赖，禁止通过 IR 转导公共基础设施来规避直接依赖。
 
 ## 关键设计约束
 
 - **双版本解耦**：不要共用一套 Lexer / Parser / AST 硬兼容 QASM 2 与 3；改为在各自 crate 中独立实现，因为 OpenQASM 3 并非 2.0 的严格超集。
 - **手写前端**：不要引入生成式解析器框架（如 `pest` / `lalrpop` / `antlr`）；改为手写 Lexer + 递归下降 / Pratt Parser，以保证错误恢复质量与精确源码位置。
-- **无 panic 解析**：面向任意非法 OpenQASM 输入，不要在库代码中触发 `panic!`（避免无不变式保障的 `unwrap()` / `expect()`）；改为收集诊断信息并尽量继续恢复解析。
-- **无磁盘强耦合**：不要在解析器或标准库加载中直接硬编码 `std::fs` 读取；改为通过 `include` 解析抽象注入并内嵌标准库文件，以兼容 WASM 与无文件系统环境。
+- **无 panic 与显式资源预算**：面向任意非法 OpenQASM / IR 输入，不要在库代码中触发 `panic!`（避免无不变式保障的 `unwrap()` / `expect()`）；前端收集诊断信息并尽量继续恢复解析，IR 与仿真器在分配和执行前落实显式内存/工作量预算与可失败分配，并保持 `#![forbid(unsafe_code)]`。
+- **无磁盘强耦合**：不要在解析器、标准库加载或仿真器中直接硬编码 `std::fs` 读取；改为通过 `include` 解析抽象注入并内嵌标准库文件，以兼容 WASM 与无文件系统环境。
 - **跨语言复用友好**：不要在公开 AST、诊断或配置类型中外泄复杂生命周期；改为使用清晰的所有权与值语义，便于后续接入 PyO3 / WASM / C ABI。
 - **Workspace 依赖统一**：不要在子 crate 中硬编码 `version`、`edition` 或重复声明公共依赖；改为继承根 `Cargo.toml` 的 `[workspace.package]` 与 `[workspace.dependencies]`。
 
@@ -49,6 +50,7 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 - 新增或修改行为时按模块职责补充单元测试，不要为尚未实现的下游阶段提前造占位代码。
 - 词法 / 语法 / 语义改动：同时覆盖合法用例与非法输入（验证错误恢复与诊断位置）。
 - 源码生成改动：补充 `parse -> emit -> parse` 往返测试。
+- 仿真与优化改动：验证与基线态向量/分布语义一致、固定种子可复现，并覆盖资源预算超限与非法输入边界。
 
 ## 维护约定
 

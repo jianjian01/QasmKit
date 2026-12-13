@@ -6,7 +6,7 @@
 
 ## 1. Workspace 结构与版本解耦
 
-QasmKit 由门面库和 4 个子 crate 组成：
+Workspace 包含门面库、它重导出的四个子库和独立的 [CPU 仿真库](sim.md)。
 
 ```text
 qasmkit（统一门面，重导出以下四个子库）
@@ -14,6 +14,8 @@ qasmkit（统一门面，重导出以下四个子库）
 ├── qasmkit-ir       # 版本无关的电路 IR（仅依赖 qasmkit-common）
 ├── qasmkit-qasm2    # OpenQASM 2 前端与 IR 转换（依赖 qasmkit-common 和 qasmkit-ir）
 └── qasmkit-qasm3    # 独立 OpenQASM 3 前端（规划中，仅依赖 qasmkit-common）
+
+qasmkit-sim          # 独立使用，依赖 qasmkit-common 和 qasmkit-ir
 ```
 
 **为什么 OpenQASM 2 与 OpenQASM 3 不共用一套前端？**
@@ -90,6 +92,7 @@ OpenQASM 3 并不是 OpenQASM 2.0 的严格超集（例如 `^` 在 2.0 中是幂
 - 立即跑通示例：[快速上手](./getting-started.md)
 - 深入了解语义模型与广播：[读取与分析电路](./qasm2/analyzing-circuits.md)
 - 查看全部选项预设：[配置项速查表](./qasm2/options-reference.md)
+- 运行理想电路仿真与采样：[仿真指南](./sim.md)
 
 ## IR 与双向转换
 

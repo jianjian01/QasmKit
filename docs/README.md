@@ -14,6 +14,7 @@
 | **理解整体架构与设计承诺**（流水线、严格/宽松、安全边界） | [核心概念](./concepts.md) |
 | **把 OpenQASM 2 接入模拟器或编译器** | [读取与分析电路](./qasm2/analyzing-circuits.md) → [规范兼容性与差异](./qasm2/compatibility.md) |
 | **构造、校验、内联 IR 并统计电路** | [IR 中间表示](./ir.md) |
+| **运行理想电路仿真、采样与计算期望值** | [仿真指南](./sim.md) |
 | **转换 OpenQASM 2 与 IR，处理相位与标准门识别** | [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md) |
 | **处理 `include` 与 `qelib1.inc` 标准门库** | [Include 机制与标准库](./qasm2/includes-and-stdlib.md) |
 | **用代码构造电路或清洗不规范 QASM** | [程序构造与规范代码生成](./qasm2/building-and-emitting.md) |
@@ -32,6 +33,10 @@
 ### IR 指南（`qasmkit::ir`）
 
 - [IR 中间表示](./ir.md) — 三层程序类型、扁平 ID、门与相位、表达式、校验、能力分级、内联、基集分解和统计。
+
+### 电路仿真（独立 crate `qasmkit-sim`）
+
+- [仿真指南](./sim.md) — 从已验证的 IR 编译执行计划，选择态向量或稳定子采样，检查资源预算。
 
 ### OpenQASM 2 指南（`qasmkit::qasm2`）
 
@@ -52,6 +57,7 @@
 ## 当前支持状态
 
 - **`qasmkit::common`（共享原语）**：已就绪（源码定位、诊断与渲染、`include` 抽象、版本原语、任意宽无符号整数）。
-- **`qasmkit::ir`** 支持构造与校验电路、查询能力、内联门、分解到目标基集及统计电路。
+- **`qasmkit::ir`**：已就绪（电路构造、校验、能力分级、门内联、基集分解与逻辑深度统计）。
+- **`qasmkit-sim`（独立 CPU 仿真库）**：已就绪（单/双精度态向量演化、Pauli 期望值与批量求值、静态/动态采样、Clifford 稳定子采样、参数扫描与显式资源预算；不由根门面重导出）。
 - **`qasmkit::qasm2`（OpenQASM 2 前端）**：已就绪（词法、语法、展开、内嵌 `qelib1.inc`、语义分析、广播模型、Builder 与严格 2.0 代码生成）。通过 [`to_ir` 与 `from_ir`](./concepts.md#ir-与双向转换) 在 OpenQASM 2 与 IR 之间转换。
 - **`qasmkit::qasm3`（OpenQASM 3 前端）**：规划中，将独立实现并与 `qasm2` 保持解耦。

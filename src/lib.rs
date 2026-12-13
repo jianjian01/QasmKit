@@ -25,6 +25,10 @@
 //!   with IR conversion via [`qasm2::to_ir`] and [`qasm2::from_ir`].
 //! - [`qasm3`]: reserved crate for the upcoming OpenQASM 3 frontend.
 //!
+//! For ideal CPU simulation, Pauli expectation values, and Clifford stabilizer
+//! sampling, the workspace also provides the standalone `qasmkit-sim` crate
+//! (not re-exported by `qasmkit`; add it directly as a dependency when needed).
+//!
 //! # Examples
 //!
 //! Parsing, verifying, and inspecting an OpenQASM 2 circuit with built-in

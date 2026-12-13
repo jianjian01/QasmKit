@@ -15,7 +15,7 @@ qasmkit = { path = "/path/to/qasmkit" }
 # qasmkit = { git = "https://github.com/jianjian01/qasmkit" }
 ```
 
-如果只需要部分能力，也可以直接按需依赖子 crate（`qasmkit-common`、`qasmkit-ir`、`qasmkit-qasm2`）。QASM 2 前端已经包含 IR 双向转换入口。
+如果只需要部分能力，也可以直接按需依赖子 crate（`qasmkit-common`、`qasmkit-ir`、`qasmkit-qasm2`）。QASM 2 前端已经包含 IR 双向转换入口。要对转换后的电路进行采样或计算期望值，请另行添加 [qasmkit-sim](sim.md)。
 
 ---
 
@@ -160,4 +160,5 @@ measure q -> c;
 - 了解如何将不规范 QASM 清洗为严格 2.0：[程序构造与规范代码生成](./qasm2/building-and-emitting.md)
 - 构造、校验、内联和统计 IR：[IR 中间表示](./ir.md)
 - 转换 QASM 2 与 IR 并处理相位：[QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)
+- 运行态向量仿真、采样、期望值计算与参数扫描：[仿真指南](./sim.md)
 - 浏览本地完整 Rustdoc：运行 `cargo doc --workspace --no-deps --open`
