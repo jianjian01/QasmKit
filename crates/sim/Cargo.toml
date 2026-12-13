@@ -1,0 +1,16 @@
+[package]
+name = "qasmkit-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qasmkit-common.workspace = true
+qasmkit-ir.workspace = true
+
+[[bench]]
+name = "optimizations"
+harness = false
+
+[[bench]]
+name = "scaling"
+harness = false

@@ -9,6 +9,9 @@ qasmkit-ir.workspace = true
 qasmkit-qasm2.workspace = true
 qasmkit-qasm3.workspace = true
 
+[dev-dependencies]
+qasmkit-sim.workspace = true
+
 [[bench]]
 name = "ir_scale"
 harness = false
@@ -17,6 +20,7 @@ harness = false
 members = [
     "crates/common",
     "crates/ir",
+    "crates/sim",
     "crates/qasm2",
     "crates/qasm3",
 ]
@@ -27,6 +31,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+qasmkit-sim = { path = "crates/sim" }
 qasmkit-ir = { path = "crates/ir" }
 qasmkit-common = { path = "crates/common" }
 qasmkit-qasm2 = { path = "crates/qasm2" }
