@@ -6,10 +6,13 @@
 
 ---
 
+独立的 [CLI](./cli.md) 可从源码安装，Unix 构建使用 `rustix` 处理文件访问。
+
 ## 按你的目标选文档
 
 | 你想做什么 | 推荐阅读路径 |
 | :--- | :--- |
+| **在终端或 CI 中处理 OpenQASM 2.0** | [命令行指南](./cli.md) · 安装、六个命令、JSON v1 和退出码 |
 | **5 分钟跑通 QasmKit**（读电路、拼电路、导出 QASM） | [快速上手](./getting-started.md) |
 | **理解整体架构与设计承诺**（流水线、严格/宽松、安全边界） | [核心概念](./concepts.md) |
 | **把 OpenQASM 2 接入模拟器或编译器** | [读取与分析电路](./qasm2/analyzing-circuits.md) → [规范兼容性与差异](./qasm2/compatibility.md) |

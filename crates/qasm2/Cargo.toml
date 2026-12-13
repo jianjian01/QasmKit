@@ -2,6 +2,9 @@
 name = "qasmkit-qasm2"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenQASM 2 parser, semantic analysis and code generation for QasmKit"
 
 [dependencies]
 qasmkit-common.workspace = true

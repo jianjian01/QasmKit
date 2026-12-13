@@ -1,6 +1,17 @@
 # QasmKit
 
-QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（library）前端基础设施**，零第三方依赖、无文件系统强耦合，面向多语言量子 SDK、模拟器、编译器与开发工具（Linter / Formatter / LSP）。
+QasmKit 是一个以 Rust 为核心的 **OpenQASM 前端基础设施**，面向多语言量子 SDK、模拟器、编译器与开发工具（Linter / Formatter / LSP）。
+
+根 crate 是门面库，各 Rust 库均无第三方依赖或文件系统强耦合。独立的 [命令行工具](docs/cli.md) 支持 OpenQASM 2.0，Unix 构建通过 `rustix` 处理文件访问。
+
+## 从源码安装命令行工具
+
+在仓库根目录执行以下命令。六个子命令、示例、JSON v1 和退出码见[命令行指南](docs/cli.md)。
+
+```sh
+cargo install --locked --path crates/cli
+qasmkit --help
+```
 
 ## 核心特性
 
@@ -61,6 +72,7 @@ assert!(qasm.starts_with("OPENQASM 2.0;\n"));
 | `qasmkit-sim` | 就绪 | 独立的纯 Rust CPU 仿真库（态向量、期望值、静态/动态采样、Clifford 稳定子采样与参数扫描），仅依赖 `qasmkit-common` 和 `qasmkit-ir`，不由根库重导出 |
 | `qasmkit-qasm2` | 就绪 | OpenQASM 2 词法、语法、`include` 展开、内嵌 `qelib1.inc`、语义分析、Builder、严格 2.0 源码生成及 IR 双向转换，直接依赖 `qasmkit-common` 和 `qasmkit-ir` |
 | `qasmkit-qasm3` | 规划中 | 独立的 OpenQASM 3.x 前端 |
+| `qasmkit-cli` | 源码安装 | 独立可执行文件 `qasmkit`，支持检查、统计、采样、规范化、展开和分解 |
 
 ## 文档
 

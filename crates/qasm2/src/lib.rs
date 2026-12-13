@@ -10,7 +10,8 @@
 //! 3. **Include expansion** ([`expand()`], [`stdlib`]): expands `include` directives
 //!    using an injected [`IncludeResolver`] and embedded `qelib1.inc` presets
 //!    ([`Qelib1::Spec`] or [`Qelib1::QiskitLegacy`]).
-//! 4. **Semantic analysis** ([`analyze`], [`analyze_with_options`], [`analyze_program`]):
+//! 4. **Semantic analysis** ([`analyze`], [`analyze_with_options`],
+//!    [`analyze_with_root_id`], [`analyze_program`]):
 //!    validates declarations, scopes, bounds, broadcasts, and constant angles,
 //!    yielding a [`VerifiedProgram`] proof token on complete success.
 //! 5. **Building & emission** ([`ProgramBuilder`], [`emit()`], [`emit_program`],
@@ -388,8 +389,58 @@ pub fn analyze_with_options(
     resolver: &dyn IncludeResolver,
     options: &AnalyzeOptions,
 ) -> FullAnalyzeOutput {
+    analyze_with_root_id(source_name, source_name, source, resolver, options)
+}
+
+/// Parses, expands, and semantically analyzes `source` using distinct canonical
+/// identity `root_id` and human-facing `display_name`.
+///
+/// This shares the exact analysis pipeline with [`analyze_with_options`],
+/// including embedded `qelib1.inc` provenance tracking for
+/// [`StdlibRecognition::VerifiedQelib1`], while allowing hosts (such as CLIs or
+/// language servers) to keep user-facing paths or `"<stdin>"` in diagnostics
+/// without losing canonical `include` cycle detection on the root file.
+///
+/// Passing an empty `root_id` (`""`) treats the root buffer as unnamed: it is
+/// excluded from root-cycle identity tracking while `display_name` is still
+/// stored in the returned [`SourceMap`].
+///
+/// # Examples
+///
+/// ```
+/// use qasmkit_common::{MemoryIncludeResolver, ResolvedInclude};
+/// use qasmkit_qasm2::{AnalyzeOptions, analyze_with_root_id};
+///
+/// let root_src = "OPENQASM 2.0;\ninclude \"helper.inc\";\n";
+/// let mut resolver = MemoryIncludeResolver::new();
+/// resolver.insert_resolved(
+///     "/workspace/main.qasm",
+///     ResolvedInclude::new("/workspace/main.qasm", "main.qasm", root_src),
+/// );
+/// resolver.insert_resolved(
+///     "/workspace/helper.inc",
+///     ResolvedInclude::new("/workspace/helper.inc", "helper.inc", "include \"main.qasm\";"),
+/// );
+///
+/// let out = analyze_with_root_id(
+///     "/workspace/main.qasm",
+///     "main.qasm",
+///     root_src,
+///     &resolver,
+///     &AnalyzeOptions::strict(),
+/// );
+/// assert!(out.diagnostics().iter().any(|d| d.code.as_deref() == Some("Q2I002")));
+/// assert_eq!(out.sources().get(out.root()).map(|f| f.name()), Some("main.qasm"));
+/// ```
+pub fn analyze_with_root_id(
+    root_id: &str,
+    display_name: &str,
+    source: &str,
+    resolver: &dyn IncludeResolver,
+    options: &AnalyzeOptions,
+) -> FullAnalyzeOutput {
     let mut sources = SourceMap::new();
-    let root = match sources.add_file(source_name, source) {
+    let root = match sources.add_file(display_name, source) {
         Ok(id) => id,
         Err(err) => {
             let d = lexer::source_too_large_error(&err, Span::new(SourceId::SYNTHETIC, 0, 0));
@@ -407,7 +458,7 @@ pub fn analyze_with_options(
 
     let parsed = parse_in_source(root, source, &options.parse);
     let (expanded, embedded) = expand::expand(
-        source_name,
+        root_id,
         &parsed.program,
         &mut sources,
         expand::Resolver {
@@ -571,5 +622,87 @@ mod tests {
         assert!(!is_strict_real_literal("1e-5"));
         assert!(!is_valid_real_literal("42"));
         assert!(!is_valid_real_literal("NaN"));
+    }
+
+    #[test]
+    fn analyze_with_root_id_separates_display_name_cycle_identity_and_stdlib_trust() {
+        use qasmkit_common::{MemoryIncludeResolver, ResolvedInclude};
+
+        // 1. Cycle detection uses `root_id` while rendered diagnostics use `display_name`.
+        let root_src = "OPENQASM 2.0;\ninclude \"helper.inc\";\n";
+        let mut resolver = MemoryIncludeResolver::new();
+        resolver.insert_resolved(
+            "/canonical/dir/helper.inc",
+            ResolvedInclude::new(
+                "/canonical/dir/helper.inc",
+                "helper.inc",
+                "include \"main.qasm\";",
+            ),
+        );
+        resolver.insert_resolved(
+            "/canonical/dir/main.qasm",
+            ResolvedInclude::new("/canonical/dir/main.qasm", "main.qasm", root_src),
+        );
+
+        let cyclic = analyze_with_root_id(
+            "/canonical/dir/main.qasm",
+            "relative/main.qasm",
+            root_src,
+            &resolver,
+            &AnalyzeOptions::strict(),
+        );
+        assert!(cyclic.verified().is_none());
+        assert_eq!(
+            cyclic.sources().get(cyclic.root()).map(|f| f.name()),
+            Some("relative/main.qasm")
+        );
+        assert!(
+            cyclic
+                .diagnostics()
+                .iter()
+                .any(|d| d.code.as_deref() == Some(diagnostic::Q2I002)),
+            "expected Q2I002, got {:?}",
+            cyclic.diagnostics()
+        );
+        let rendered = cyclic.render_diagnostics();
+        assert!(rendered.contains("relative/main.qasm"), "{rendered}");
+
+        // 2. Empty `root_id` (e.g. `<stdin>`) preserves display name and trusted embedded qelib1.
+        let bell = "\
+OPENQASM 2.0;
+include \"qelib1.inc\";
+qreg q[2];
+h q[0];
+cx q[0], q[1];
+";
+        let out = analyze_with_root_id(
+            "",
+            "<stdin>",
+            bell,
+            &NoopIncludeResolver,
+            &AnalyzeOptions::strict(),
+        );
+        assert_eq!(
+            out.sources().get(out.root()).map(|f| f.name()),
+            Some("<stdin>")
+        );
+        let verified = out.verified().expect("valid bell circuit");
+        let to_ir_opts = ToIrOptions {
+            recognize_stdlib: StdlibRecognition::VerifiedQelib1,
+            ..ToIrOptions::default()
+        };
+        let ir = verified.to_ir(&to_ir_opts).expect("verified IR");
+        let stats = qasmkit_ir::analyze_stats(&ir, &Default::default()).expect("stats");
+        assert!(
+            stats
+                .standard_gate_counts
+                .contains(&(qasmkit_ir::StandardGate::H, 1))
+        );
+        assert!(
+            stats
+                .standard_gate_counts
+                .contains(&(qasmkit_ir::StandardGate::Cx, 1))
+        );
+        assert!(stats.user_gate_counts.is_empty());
     }
 }

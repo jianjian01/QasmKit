@@ -2,5 +2,8 @@
 name = "qasmkit-common"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared source, diagnostic and include types for QasmKit"
 
 [dependencies]
