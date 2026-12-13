@@ -403,7 +403,13 @@ impl<'a> Lower<'a> {
         let target = self.resolve_target(call.gate, s)?;
         let in_gate = gate_body.is_some();
         let width = call.plan.width();
-        self.instructions(width, s)?;
+        if in_gate {
+            self.instructions(width, s)?;
+        } else if width > self.ops {
+            return Err(Diagnostic::error("lowered instruction limit exceeded")
+                .with_code("Q3R001")
+                .with_primary_label(s, "operation budget exhausted"));
+        }
         let mut control_total = 0usize;
         for m in &call.modifiers {
             if let BoundModifier::Control { count, .. } = m {

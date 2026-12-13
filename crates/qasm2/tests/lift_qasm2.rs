@@ -406,8 +406,10 @@ fn namespace_identifier_and_bare_qubit_errors_report_exact_spans() {
     assert_eq!(diags[0].code.as_deref(), Some("LQ2105"));
     assert_eq!(diags[0].labels.len(), 2);
 
-    // Collision with synthesized standard gate name (`qreg h[1]` + `StandardGate::H`)
-    for synth in [true, false] {
+    // Collision with standard gate name (`qreg h[1]` + `StandardGate::H`):
+    // - without synthesis (`false`), external qelib1 name cannot be renamed -> NameConflict;
+    // - with synthesis (`true`), lifter assigns a deterministic conflict-free alias.
+    {
         let mut b = IrBuilder::new();
         let r = b.add_qreg("h", 1, s1).unwrap();
         let q0 = b.qubit(r, 0, s1).unwrap();
@@ -415,9 +417,10 @@ fn namespace_identifier_and_bare_qubit_errors_report_exact_spans() {
             .gate(GateTarget::Standard(StandardGate::H), vec![], &[q0], s2)
             .unwrap();
         let v = b.build_verified(&VerifyOptions::default()).unwrap();
-        let mut opts = FromIrOptions::default();
-        opts.synthesize_standard_gate_defs = synth;
-        let err = from_ir(&v, &opts).unwrap_err();
+
+        let mut no_synth = FromIrOptions::default();
+        no_synth.synthesize_standard_gate_defs = false;
+        let err = from_ir(&v, &no_synth).unwrap_err();
         assert_eq!(
             err,
             FromIrError::NameConflict {
@@ -426,6 +429,14 @@ fn namespace_identifier_and_bare_qubit_errors_report_exact_spans() {
                 previous: Some(s1),
             }
         );
+
+        let lifted = from_ir(&v, &FromIrOptions::default()).unwrap();
+        let text = qasmkit_qasm2::emit(&lifted.into_program()).unwrap();
+        assert!(text.contains("gate qasmkit_h "));
+        assert!(text.contains("qreg h[1];"));
+        assert!(text.contains("qasmkit_h h[0];"));
+        let reanalyzed = qasmkit_qasm2::analyze("renamed.qasm", &text);
+        assert!(reanalyzed.into_verified().is_ok());
     }
 
     // Bare uncovered qubit
@@ -1284,5 +1295,143 @@ fn work_budget_charges_each_standard_gate_name_copy() {
     assert_eq!(
         minimum_work(StandardGate::Sxdg) - minimum_work(StandardGate::X),
         8 * 3
+    );
+}
+
+#[test]
+fn sparse_and_reordered_qregs_preserve_global_indices_or_reject_gaps() {
+    // 1. Reordered contiguous qregs `[b@1, a@0]` with X(1) must emit `a` before `b`
+    //    so re-lowering keeps X on global qubit 1.
+    let reordered = IrProgram {
+        num_qubits: 2,
+        qregs: vec![
+            ir::QubitReg::new("b", 1, 1, S),
+            ir::QubitReg::new("a", 0, 1, S),
+        ],
+        blocks: vec![ir::Block {
+            ops: vec![Op::GateCall {
+                target: GateTarget::Standard(StandardGate::X),
+                modifiers: Vec::new(),
+                params: Vec::new(),
+                targets: vec![qbit(1)],
+                span: S,
+            }],
+        }],
+        ..Default::default()
+    };
+    let v_reordered = reordered.into_verified(&VerifyOptions::default()).unwrap();
+    let lifted = from_ir(&v_reordered, &FromIrOptions::default()).unwrap();
+    let text = qasmkit_qasm2::emit(&lifted.into_program()).unwrap();
+    let reanalyzed = qasmkit_qasm2::analyze("reordered.qasm", &text)
+        .into_verified()
+        .unwrap();
+    let roundtripped =
+        qasmkit_qasm2::to_ir(&reanalyzed, &qasmkit_qasm2::ToIrOptions::default()).unwrap();
+    assert_eq!(roundtripped.num_qubits(), 2);
+    match &roundtripped.block(roundtripped.entry()).unwrap().ops[0] {
+        Op::GateCall { targets, .. } => assert_eq!(targets, &[qbit(1)]),
+        other => panic!("expected X gate call, got {other:?}"),
+    }
+
+    // 2. Leading gap: `num_qubits = 3`, only `b@1` -> rejects UncoveredQubit(0).
+    let leading_gap = IrProgram {
+        num_qubits: 3,
+        qregs: vec![ir::QubitReg::new("b", 1, 1, S)],
+        blocks: vec![ir::Block {
+            ops: vec![Op::GateCall {
+                target: GateTarget::Standard(StandardGate::X),
+                modifiers: Vec::new(),
+                params: Vec::new(),
+                targets: vec![qbit(1)],
+                span: S,
+            }],
+        }],
+        ..Default::default()
+    };
+    let v_lead = leading_gap
+        .into_verified(&VerifyOptions::default())
+        .unwrap();
+    assert_eq!(
+        from_ir(&v_lead, &FromIrOptions::default()).unwrap_err(),
+        FromIrError::UncoveredQubit {
+            qubit: QubitId::new(0),
+            span: Span::DUMMY,
+        }
+    );
+
+    // 3. Middle gap: `num_qubits = 3`, `[b@0, a@2]` -> rejects UncoveredQubit(1).
+    let middle_gap = IrProgram {
+        num_qubits: 3,
+        qregs: vec![
+            ir::QubitReg::new("b", 0, 1, S),
+            ir::QubitReg::new("a", 2, 1, S),
+        ],
+        blocks: vec![ir::Block {
+            ops: vec![Op::GateCall {
+                target: GateTarget::Standard(StandardGate::X),
+                modifiers: Vec::new(),
+                params: Vec::new(),
+                targets: vec![qbit(2)],
+                span: S,
+            }],
+        }],
+        ..Default::default()
+    };
+    let v_mid = middle_gap.into_verified(&VerifyOptions::default()).unwrap();
+    assert_eq!(
+        from_ir(&v_mid, &FromIrOptions::default()).unwrap_err(),
+        FromIrError::UncoveredQubit {
+            qubit: QubitId::new(1),
+            span: Span::DUMMY,
+        }
+    );
+
+    // 4. Trailing uncovered qubit: `num_qubits = 3`, `[b@0..2]` -> rejects UncoveredQubit(2).
+    let trailing_gap = IrProgram {
+        num_qubits: 3,
+        qregs: vec![ir::QubitReg::new("b", 0, 2, S)],
+        blocks: vec![ir::Block {
+            ops: vec![Op::GateCall {
+                target: GateTarget::Standard(StandardGate::X),
+                modifiers: Vec::new(),
+                params: Vec::new(),
+                targets: vec![qbit(0)],
+                span: S,
+            }],
+        }],
+        ..Default::default()
+    };
+    let v_tail = trailing_gap
+        .into_verified(&VerifyOptions::default())
+        .unwrap();
+    assert_eq!(
+        from_ir(&v_tail, &FromIrOptions::default()).unwrap_err(),
+        FromIrError::UncoveredQubit {
+            qubit: QubitId::new(2),
+            span: Span::DUMMY,
+        }
+    );
+
+    // 5. User `qreg p[1]` + `StandardGate::P` (e.g. recognized from `u1(pi/3)`) lifts cleanly.
+    let mut bp = IrBuilder::new();
+    let rp = bp.add_qreg("p", 1, S).unwrap();
+    let qp0 = bp.qubit(rp, 0, S).unwrap();
+    bp.entry()
+        .gate(
+            GateTarget::Standard(StandardGate::P),
+            vec![ir::Param::Float(std::f64::consts::FRAC_PI_3)],
+            &[qp0],
+            S,
+        )
+        .unwrap();
+    let ir_p = bp.build_verified(&VerifyOptions::default()).unwrap();
+    let lifted_p = from_ir(&ir_p, &FromIrOptions::default()).unwrap();
+    let emitted_p = qasmkit_qasm2::emit(&lifted_p.into_program()).unwrap();
+    assert!(emitted_p.contains("gate qasmkit_p("), "{emitted_p}");
+    assert!(emitted_p.contains("qasmkit_p("), "{emitted_p}");
+    assert!(
+        qasmkit_qasm2::analyze("p_roundtrip.qasm", &emitted_p)
+            .into_verified()
+            .is_ok()
     );
 }

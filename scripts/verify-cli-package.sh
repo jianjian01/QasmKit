@@ -10,7 +10,7 @@ export CARGO_TARGET_DIR="$work/target"
 # Cargo 1.97.1 can fail with "no hash listed" when verifying unpublished
 # workspace dependencies. Compile and test the archives via cargo install.
 cargo package --locked --offline --allow-dirty --no-verify \
-    -p qasmkit-common -p qasmkit-ir -p qasmkit-qasm2 -p qasmkit-qasm3 -p qasmkit-sim -p qasmkit-cli
+    -p qasmkit-common -p qasmkit-ir -p qasmkit-qasm2 -p qasmkit-qasm3 -p qasmkit-sim -p qasmkit -p qasmkit-cli
 cargo vendor --locked --offline "$work/vendor" > "$work/sources.toml"
 
 export CARGO_HOME="$work/cargo-home"
@@ -24,7 +24,7 @@ for archive in target/package/qasmkit-*.crate; do
         > "vendor/$(basename "$archive" .crate)/.cargo-checksum.json"
 done
 # Re-run normal Cargo verification for each package with isolated dependencies.
-for package in qasmkit-common qasmkit-ir qasmkit-qasm2 qasmkit-qasm3 qasmkit-sim qasmkit-cli; do
+for package in qasmkit-common qasmkit-ir qasmkit-qasm2 qasmkit-qasm3 qasmkit-sim qasmkit qasmkit-cli; do
     (cd "$repo" && cargo package --offline --locked --allow-dirty --config "$work/sources.toml" -p "$package")
 done
 cargo install --config "$work/sources.toml" --locked --offline --root "$work/install" qasmkit-cli

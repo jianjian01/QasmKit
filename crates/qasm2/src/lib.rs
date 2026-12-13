@@ -457,42 +457,80 @@ pub fn analyze_with_root_id(
     };
 
     let parsed = parse_in_source(root, source, &options.parse);
-    let (expanded, embedded) = expand::expand(
-        root_id,
-        &parsed.program,
-        &mut sources,
-        expand::Resolver {
-            user: resolver,
-            variant: options.qelib1,
-            precedence: options.qelib1_precedence,
-        },
-        &options.parse,
-        &options.expand,
-    );
+    let has_include = parsed
+        .program
+        .statements
+        .iter()
+        .any(|stmt| matches!(stmt, ast::Stmt::Include { .. }));
 
-    let analyzed = semantic::analyze_program(
-        expanded.version.as_ref(),
-        &expanded.statements,
-        &options.semantic,
-        &embedded,
-    );
-    let (program_result, sem_diags) = analyzed.into_parts();
-    let (resolved, semantic_complete) = match program_result {
-        Ok(verified) => (verified.into_resolved(), true),
-        Err(partial) => (partial, false),
+    let (comments, include_edges, diagnostics, resolved, semantic_complete) = if !has_include {
+        // Fast path: no `include` directives, so avoid cloning all root AST statements.
+        let embedded = expand::EmbeddedSources::default();
+        let analyzed = semantic::analyze_program(
+            parsed.program.version.as_ref(),
+            &parsed.program.statements,
+            &options.semantic,
+            &embedded,
+        );
+        let (program_result, sem_diags) = analyzed.into_parts();
+        let (resolved, semantic_complete) = match program_result {
+            Ok(verified) => (verified.into_resolved(), true),
+            Err(partial) => (partial, false),
+        };
+        let mut diagnostics = parsed.diagnostics;
+        diagnostics.extend(sem_diags);
+        (
+            parsed.comments,
+            Vec::new(),
+            diagnostics,
+            resolved,
+            semantic_complete,
+        )
+    } else {
+        let (expanded, embedded) = expand::expand(
+            root_id,
+            &parsed.program,
+            &mut sources,
+            expand::Resolver {
+                user: resolver,
+                variant: options.qelib1,
+                precedence: options.qelib1_precedence,
+            },
+            &options.parse,
+            &options.expand,
+        );
+
+        let analyzed = semantic::analyze_program(
+            expanded.version.as_ref(),
+            &expanded.statements,
+            &options.semantic,
+            &embedded,
+        );
+        let (program_result, sem_diags) = analyzed.into_parts();
+        let (resolved, semantic_complete) = match program_result {
+            Ok(verified) => (verified.into_resolved(), true),
+            Err(partial) => (partial, false),
+        };
+
+        let mut comments = parsed.comments;
+        comments.extend(expanded.comments);
+        let mut diagnostics = parsed.diagnostics;
+        diagnostics.extend(expanded.diagnostics);
+        diagnostics.extend(sem_diags);
+        (
+            comments,
+            expanded.include_edges,
+            diagnostics,
+            resolved,
+            semantic_complete,
+        )
     };
-
-    let mut comments = parsed.comments;
-    comments.extend(expanded.comments);
-    let mut diagnostics = parsed.diagnostics;
-    diagnostics.extend(expanded.diagnostics);
-    diagnostics.extend(sem_diags);
 
     FullAnalyzeOutput::new(
         sources,
         root,
         comments,
-        expanded.include_edges,
+        include_edges,
         diagnostics,
         resolved,
         semantic_complete,

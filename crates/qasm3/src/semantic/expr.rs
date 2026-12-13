@@ -543,7 +543,53 @@ impl Checker<'_> {
         })
     }
 
-    fn eval_node(&mut self, _id: ExprId, expr: &Expr, span: Span) -> Evaluated {
+    fn parse_wide_bitstring(&mut self, raw: &str, span: Span) -> Option<UnsignedInt> {
+        let mut digits: Vec<u8> = Vec::new();
+        if !self.allocate(span, digits.try_reserve(1)) {
+            return None;
+        }
+        digits.push(0);
+        let mut all_zero = true;
+        for b in raw.bytes() {
+            if !matches!(b, b'0' | b'1') {
+                continue;
+            }
+            if b == b'1' {
+                all_zero = false;
+            }
+            if all_zero {
+                continue;
+            }
+            if !self.spend(span, digits.len().max(1)) {
+                return None;
+            }
+            let mut carry = b - b'0';
+            for d in &mut digits {
+                let v = (*d) * 2 + carry;
+                *d = v % 10;
+                carry = v / 10;
+            }
+            if carry != 0 {
+                if !self.allocate(span, digits.try_reserve(1)) {
+                    return None;
+                }
+                digits.push(carry);
+            }
+        }
+        if all_zero {
+            return Some(UnsignedInt::from(0u64));
+        }
+        let mut text = String::new();
+        if !self.allocate(span, text.try_reserve(digits.len())) {
+            return None;
+        }
+        for &d in digits.iter().rev() {
+            text.push(char::from(b'0' + d));
+        }
+        UnsignedInt::from_decimal_str(&text)
+    }
+
+    fn eval_node(&mut self, id: ExprId, expr: &Expr, span: Span) -> Evaluated {
         use std::f64::consts::{E, PI, TAU};
         match expr {
             Expr::Integer(raw) | Expr::Float(raw) | Expr::Imaginary(raw) | Expr::BitString(raw) => {
@@ -566,6 +612,14 @@ impl Checker<'_> {
                             value,
                             scalar: false,
                         });
+                    }
+                    if let Some(wide) = self.parse_wide_bitstring(raw, span) {
+                        let r = self.resolved.wide_bitstrings.try_reserve(1);
+                        if self.allocate(span, r) {
+                            self.resolved
+                                .wide_bitstrings
+                                .insert((self.instance, id), wide);
+                        }
                     }
                     return Ok(Value::Bits {
                         width,

@@ -329,6 +329,17 @@ impl Checker<'_> {
                 if self.allocate(name.span, r) {
                     self.immutable.insert(id);
                 }
+                if let Some(init_id) = init {
+                    let r = self.resolved.stretch_constraints.try_reserve(1);
+                    if self.allocate(name.span, r) {
+                        self.resolved.stretch_constraints.push(StretchConstraint {
+                            instance: self.instance,
+                            symbol: id,
+                            expr: init_id,
+                            span: name.span,
+                        });
+                    }
+                }
             }
             return;
         }

@@ -442,34 +442,71 @@ impl Checker<'_> {
             }
         }
 
-        // Check aliasing among quantum arguments.
-        for i in 0..q_args.len() {
-            for j in (i + 1)..q_args.len() {
-                if self.views_overlap(&q_args[i].1, &q_args[j].1, q_args[j].0) {
-                    self.report(
-                        Diagnostic::error("overlapping quantum arguments in subroutine call")
-                            .with_code("Q3B001")
-                            .with_primary_label(q_args[j].0, "overlaps an earlier argument")
-                            .with_secondary_label(q_args[i].0, "earlier argument"),
-                    );
+        // Check aliasing among quantum arguments in O(total width).
+        let mut seen_qubits: HashMap<Place, Span> = HashMap::new();
+        let mut any_dynamic_q = false;
+        for &(arg_span, ref view) in &q_args {
+            if !self.spend(arg_span, 1) {
+                return Value::Error;
+            }
+            if view.is_dynamic() {
+                any_dynamic_q = true;
+                continue;
+            }
+            let mut reported = false;
+            for k in 0..view.len() {
+                if !self.spend(arg_span, 1) {
+                    return Value::Error;
+                }
+                if let Some(p) = view.get(k) {
+                    if let Some(&first_span) = seen_qubits.get(&p) {
+                        if !reported {
+                            self.report(
+                                Diagnostic::error(
+                                    "overlapping quantum arguments in subroutine call",
+                                )
+                                .with_code("Q3B001")
+                                .with_primary_label(arg_span, "overlaps an earlier argument")
+                                .with_secondary_label(first_span, "earlier argument"),
+                            );
+                            reported = true;
+                        }
+                    } else {
+                        if !self.allocate(arg_span, seen_qubits.try_reserve(1)) {
+                            return Value::Error;
+                        }
+                        seen_qubits.insert(p, arg_span);
+                    }
                 }
             }
         }
+        if any_dynamic_q && q_args.len() > 1 {
+            self.runtime_check(span, RuntimeCheckKind::Distinct);
+        }
 
-        // Check mutable aliasing among array reference arguments.
-        for i in 0..array_args.len() {
-            for j in (i + 1)..array_args.len() {
-                if array_args[i].0 == array_args[j].0
-                    && (array_args[i].1 == ArrayRefKind::Mutable
-                        || array_args[j].1 == ArrayRefKind::Mutable)
-                {
+        // Check mutable aliasing among array reference arguments in O(N).
+        let mut seen_arrays: HashMap<SymbolId, (ArrayRefKind, Span)> = HashMap::new();
+        for &(sym, kind, arg_span) in &array_args {
+            if !self.spend(arg_span, 1) {
+                return Value::Error;
+            }
+            if let Some(&(prev_kind, prev_span)) = seen_arrays.get(&sym) {
+                if prev_kind == ArrayRefKind::Mutable || kind == ArrayRefKind::Mutable {
                     self.report(
                         Diagnostic::error("mutable array argument aliases another argument")
                             .with_code("Q3B001")
-                            .with_primary_label(array_args[j].2, "aliases an earlier array")
-                            .with_secondary_label(array_args[i].2, "earlier array argument"),
+                            .with_primary_label(arg_span, "aliases an earlier array")
+                            .with_secondary_label(prev_span, "earlier array argument"),
                     );
                 }
+                if kind == ArrayRefKind::Mutable && prev_kind != ArrayRefKind::Mutable {
+                    seen_arrays.insert(sym, (kind, arg_span));
+                }
+            } else {
+                if !self.allocate(arg_span, seen_arrays.try_reserve(1)) {
+                    return Value::Error;
+                }
+                seen_arrays.insert(sym, (kind, arg_span));
             }
         }
 
@@ -607,36 +644,6 @@ impl Checker<'_> {
             }
         }
         None
-    }
-
-    fn views_overlap(&mut self, a: &View, b: &View, span: Span) -> bool {
-        if a.is_dynamic() || b.is_dynamic() {
-            self.runtime_check(span, RuntimeCheckKind::Distinct);
-            return false;
-        }
-        let mut seen = HashSet::new();
-        for i in 0..a.len() {
-            if !self.spend(span, 1) {
-                return false;
-            }
-            if let Some(p) = a.get(i) {
-                if !self.allocate(span, seen.try_reserve(1)) {
-                    return false;
-                }
-                seen.insert(p);
-            }
-        }
-        for i in 0..b.len() {
-            if !self.spend(span, 1) {
-                return false;
-            }
-            if let Some(p) = b.get(i)
-                && seen.contains(&p)
-            {
-                return true;
-            }
-        }
-        false
     }
 
     /// Conservatively checks whether every execution path through `block`

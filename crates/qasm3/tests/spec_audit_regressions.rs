@@ -384,3 +384,284 @@ fn low_priority_extern_creg_emit_and_pragma_rules() {
         "annotation on pragma must be rejected"
     );
 }
+
+#[test]
+fn audit_delay_and_subroutine_overlap_are_linear_and_budgeted() {
+    use qasmkit_common::NoopIncludeResolver;
+    use qasmkit_qasm3::semantic::RuntimeCheckKind;
+    use qasmkit_qasm3::{AnalyzeOptions, analyze_with_options};
+
+    // 1. Dynamic delay operands emit at most one Distinct obligation instead of O(N^2).
+    let mut src =
+        String::from("OPENQASM 3.1;\nqubit[300] q;\nfor int k in [0:1] {\n  delay[10ns] ");
+    for i in 0..200 {
+        if i > 0 {
+            src.push_str(", ");
+        }
+        src.push_str("q[k]");
+    }
+    src.push_str(";\n}\n");
+    let dyn_opts = AnalyzeOptions {
+        dynamic_qubit_indices: true,
+        ..AnalyzeOptions::default()
+    };
+    let out = analyze_with_options("dyn_delay.qasm", &src, &NoopIncludeResolver, &dyn_opts);
+    let verified = out
+        .verified()
+        .unwrap_or_else(|| panic!("dynamic delay must analyze cleanly: {:?}", out.diagnostics));
+    let distinct_count = verified
+        .resolved()
+        .runtime_checks
+        .iter()
+        .filter(|c| matches!(c.kind, RuntimeCheckKind::Distinct))
+        .count();
+    assert_eq!(distinct_count, 1, "expected O(1) Distinct check per delay");
+
+    // Tight max_work must reject large static delay with Q3R001.
+    let mut static_delay = String::from("OPENQASM 3.1;\nqubit[200] q;\ndelay[10ns] ");
+    for i in 0..200 {
+        if i > 0 {
+            static_delay.push_str(", ");
+        }
+        static_delay.push_str(&format!("q[{i}]"));
+    }
+    static_delay.push_str(";\n");
+    let tight = AnalyzeOptions {
+        max_work: 150,
+        ..AnalyzeOptions::default()
+    };
+    let limited = analyze_with_options(
+        "tight_delay.qasm",
+        &static_delay,
+        &NoopIncludeResolver,
+        &tight,
+    );
+    assert!(limited.failed());
+    assert!(
+        limited
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("Q3R001")),
+        "{:?}",
+        limited.diagnostics
+    );
+
+    // 2. Dynamic subroutine quantum args also emit at most one Distinct check.
+    let mut sub_src = String::from("OPENQASM 3.1;\nqubit[100] q;\ndef f(");
+    for i in 0..64 {
+        if i > 0 {
+            sub_src.push_str(", ");
+        }
+        sub_src.push_str(&format!("qubit a{i}"));
+    }
+    sub_src.push_str(") {}\nfor int k in [0:1] {\n  f(");
+    for i in 0..64 {
+        if i > 0 {
+            sub_src.push_str(", ");
+        }
+        sub_src.push_str("q[k]");
+    }
+    sub_src.push_str(");\n}\n");
+    let sub_out = analyze_with_options("dyn_sub.qasm", &sub_src, &NoopIncludeResolver, &dyn_opts);
+    let sub_verified = sub_out.verified().expect("dynamic subroutine call");
+    let sub_distinct = sub_verified
+        .resolved()
+        .runtime_checks
+        .iter()
+        .filter(|c| matches!(c.kind, RuntimeCheckKind::Distinct))
+        .count();
+    assert_eq!(sub_distinct, 1);
+}
+
+#[test]
+fn audit_extreme_duration_exponents_do_not_panic() {
+    for lit in [
+        "1e-2147483648s",
+        "1e2147483647s",
+        "1.234e-2147483648ns",
+        "1e-2147483640ns",
+        "0.00001e-2147483644s",
+    ] {
+        let src = format!("OPENQASM 3.0;\nduration d = {lit};\n");
+        let out = analyze("extreme_dur.qasm", &src);
+        assert!(out.failed(), "expected error for {lit}");
+    }
+}
+
+#[test]
+fn audit_wide_bitstring_129_and_256_roundtrip_from_ir_to_ir() {
+    use qasmkit_common::{Span, UnsignedInt};
+    use qasmkit_ir::{
+        BinaryOp, ClassicalType, ExprNode, GateTarget, IrBuilder, StandardGate, VerifyOptions,
+    };
+    use qasmkit_qasm3::{
+        LiftInput, LiftOptions, LowerOptions, from_ir_with_options, to_ir_with_options,
+    };
+
+    for width in [128u32, 129, 256] {
+        let mut b = IrBuilder::new();
+        let qreg = b.add_qreg("q", 1, Span::DUMMY).unwrap();
+        let q0 = b.qubit(qreg, 0, Span::DUMMY).unwrap();
+        let creg = b.add_bit_reg("c", width, Span::DUMMY).unwrap();
+        // Compare the wide register to 2^128 + 1 when width >= 129.
+        let cond_val = if width >= 129 {
+            UnsignedInt::from_decimal_str("340282366920938463463374607431768211457").unwrap()
+        } else {
+            UnsignedInt::from(1u64)
+        };
+        let lhs = b.expr(ExprNode::Var(creg, Span::DUMMY)).unwrap();
+        let rhs = b
+            .expr(ExprNode::UnsignedInt(cond_val, Span::DUMMY))
+            .unwrap();
+        let cond = b
+            .expr(ExprNode::Binary {
+                op: BinaryOp::Eq,
+                lhs,
+                rhs,
+                span: Span::DUMMY,
+            })
+            .unwrap();
+        let then_block = b.add_block(Span::DUMMY).unwrap();
+        b.block(then_block, Span::DUMMY)
+            .unwrap()
+            .gate(
+                GateTarget::Standard(StandardGate::X),
+                vec![],
+                &[q0],
+                Span::DUMMY,
+            )
+            .unwrap();
+        b.entry().reset(q0, Span::DUMMY).unwrap();
+        b.entry()
+            .if_else(cond, then_block, None, Span::DUMMY)
+            .unwrap();
+        let verified_ir = b
+            .build_verified(&VerifyOptions::default())
+            .expect("valid wide IR");
+        let lifted = from_ir_with_options(
+            &verified_ir,
+            &LiftOptions {
+                input: LiftInput::RequireReset,
+                ..LiftOptions::default()
+            },
+        )
+        .expect("from_ir must succeed for wide register");
+
+        let analyzed = analyze("wide.qasm", &lifted);
+        let verified_qasm = analyzed.verified().unwrap_or_else(|| {
+            panic!(
+                "analyze failed for width {width}: {:?}",
+                analyzed.diagnostics
+            )
+        });
+        let roundtripped = to_ir_with_options(verified_qasm, &LowerOptions::default())
+            .unwrap_or_else(|e| panic!("to_ir failed for width {width}: {e:?}"));
+        assert_eq!(roundtripped.vars().len(), 1);
+        assert_eq!(roundtripped.vars()[0].ty, ClassicalType::BitReg(width));
+    }
+}
+
+#[test]
+fn audit_stretch_linear_negative_coeff_and_constraints_preserved() {
+    let ok = analyze(
+        "stretch_linear.qasm",
+        r#"
+OPENQASM 3.0;
+qubit q;
+stretch a;
+stretch b;
+stretch c;
+stretch d = a + 2 * c;
+stretch e = -0.5 * b + c;
+delay[d] q;
+delay[e] q;
+"#,
+    );
+    let verified = ok
+        .verified()
+        .unwrap_or_else(|| panic!("expected valid stretch linear init: {:?}", ok.diagnostics));
+    assert_eq!(verified.resolved().stretch_constraints.len(), 2);
+    let names: Vec<&str> = verified
+        .resolved()
+        .stretch_constraints
+        .iter()
+        .map(|c| verified.resolved().symbols[c.symbol.0].name.as_str())
+        .collect();
+    assert_eq!(names, ["d", "e"]);
+
+    // Strictly negative standalone stretch delays must still be rejected.
+    for bad in [
+        "OPENQASM 3.0;\nqubit q;\nstretch s;\ndelay[-s] q;\n",
+        "OPENQASM 3.0;\nqubit q;\nstretch s;\ndelay[-2 * s] q;\n",
+    ] {
+        assert!(analyze("bad_neg_stretch.qasm", bad).failed(), "{bad}");
+    }
+}
+
+#[test]
+fn audit_lower_max_ops_counts_if_and_nested_if_exact_boundaries() {
+    use qasmkit_qasm3::{LowerOptions, to_ir_with_options};
+
+    // Single empty `if`: requires exactly 1 op.
+    let one_if = analyze(
+        "one_if.qasm",
+        "OPENQASM 3.1;\nbit[1] c = \"0\";\nif (c == 0) {}\n",
+    );
+    let v1 = one_if
+        .verified()
+        .unwrap_or_else(|| panic!("one_if failed: {:?}", one_if.diagnostics));
+    let err0 = to_ir_with_options(
+        v1,
+        &LowerOptions {
+            max_ops: 0,
+            ..LowerOptions::default()
+        },
+    )
+    .expect_err("max_ops=0 must reject Op::If");
+    assert_eq!(err0.code.as_deref(), Some("Q3R001"));
+    to_ir_with_options(
+        v1,
+        &LowerOptions {
+            max_ops: 1,
+            ..LowerOptions::default()
+        },
+    )
+    .expect("max_ops=1 must accept single empty Op::If");
+
+    // Nested `if` with 1 gate inside: requires 1 (outer If) + 1 (inner If) + 1 (X) = 3 ops (+1 reset = 4).
+    let nested = analyze(
+        "nested_if.qasm",
+        r#"
+OPENQASM 3.1;
+include "stdgates.inc";
+qubit q;
+bit[1] c = "0";
+reset q;
+if (c == 0) {
+    if (c == 0) {
+        x q;
+    }
+}
+"#,
+    );
+    let v2 = nested
+        .verified()
+        .unwrap_or_else(|| panic!("nested failed: {:?}", nested.diagnostics));
+    let err3 = to_ir_with_options(
+        v2,
+        &LowerOptions {
+            max_ops: 3,
+            ..LowerOptions::default()
+        },
+    )
+    .expect_err("max_ops=3 must reject 4-op nested if");
+    assert_eq!(err3.code.as_deref(), Some("Q3R001"));
+    to_ir_with_options(
+        v2,
+        &LowerOptions {
+            max_ops: 4,
+            ..LowerOptions::default()
+        },
+    )
+    .expect("max_ops=4 must accept 4-op nested if");
+}

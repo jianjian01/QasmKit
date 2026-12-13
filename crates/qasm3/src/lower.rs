@@ -400,6 +400,7 @@ impl<'a> Lower<'a> {
     }
     fn emit(&mut self, b: ir::BlockId, op: Op) -> Result<()> {
         let s = op.span();
+        self.instructions(1, s)?;
         push(&mut self.ir.blocks[b.index()].ops, op, s)?;
         Ok(())
     }
@@ -411,7 +412,11 @@ impl<'a> Lower<'a> {
         s: Span,
     ) -> Result<()> {
         let v = self.view(source)?;
-        self.instructions(v.len(), s)?;
+        if v.len() > self.ops {
+            return Err(Diagnostic::error("lowered instruction limit exceeded")
+                .with_code("Q3R001")
+                .with_primary_label(s, "operation budget exhausted"));
+        }
         for i in 0..v.len() {
             let qubit = self.qubit(place(v, i, s)?, s, false)?;
             let target = if let Some(t) = target {
@@ -494,14 +499,17 @@ impl<'a> Lower<'a> {
             }
             Stmt::Reset(target) => {
                 let v = self.view(*target)?;
-                self.instructions(v.len(), s)?;
+                if v.len() > self.ops {
+                    return Err(Diagnostic::error("lowered instruction limit exceeded")
+                        .with_code("Q3R001")
+                        .with_primary_label(s, "operation budget exhausted"));
+                }
                 for i in 0..v.len() {
                     let qubit = self.qubit(place(v, i, s)?, s, true)?;
                     self.emit(b, Op::Reset { qubit, span: s })?;
                 }
             }
             Stmt::Barrier(args) => {
-                self.instructions(1, s)?;
                 let targets = if args.is_empty() {
                     if self.visible == self.ir.num_qubits {
                         ir::BarrierTargets::All

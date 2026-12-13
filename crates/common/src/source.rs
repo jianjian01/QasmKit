@@ -42,7 +42,13 @@ pub struct SourceFile {
     name: String,
     text: String,
     line_starts: Vec<u32>,
+    is_ascii: bool,
+    /// Per-chunk `(byte_offset, scalar_col, utf16_col)` checkpoints within a line,
+    /// populated only when `!is_ascii` and the file is large enough to benefit.
+    checkpoints: Vec<(u32, u32, u32)>,
 }
+
+const CHECKPOINT_STRIDE: usize = 512;
 
 impl SourceFile {
     /// Creates a source file, rejecting texts longer than `u32::MAX` bytes.
@@ -61,11 +67,16 @@ impl SourceFile {
         }
         let mut line_starts = vec![0u32];
         let bytes = text.as_bytes();
+        let mut is_ascii = true;
         let mut i = 0;
         // Every offset fits into `u32` because the length was checked above.
         // LF (`\n`), CRLF (`\r\n`), and bare CR (`\r`) all terminate a line.
         while i < bytes.len() {
-            match bytes[i] {
+            let b = bytes[i];
+            if b >= 0x80 {
+                is_ascii = false;
+            }
+            match b {
                 b'\n' => {
                     i += 1;
                     line_starts.push(i as u32);
@@ -81,11 +92,38 @@ impl SourceFile {
                 _ => i += 1,
             }
         }
+        let mut checkpoints = Vec::new();
+        if !is_ascii && text.len() >= CHECKPOINT_STRIDE {
+            let mut scalar_col = 0u32;
+            let mut utf16_col = 0u32;
+            let mut next_mark = CHECKPOINT_STRIDE;
+            let mut line_idx = 0usize;
+            for (offset, ch) in text.char_indices() {
+                while line_idx + 1 < line_starts.len()
+                    && offset >= line_starts[line_idx + 1] as usize
+                {
+                    line_idx += 1;
+                    scalar_col = 0;
+                    utf16_col = 0;
+                    next_mark = (line_starts[line_idx] as usize).saturating_add(CHECKPOINT_STRIDE);
+                }
+                if offset >= next_mark {
+                    checkpoints.push((offset as u32, scalar_col, utf16_col));
+                    next_mark = offset.saturating_add(CHECKPOINT_STRIDE);
+                }
+                if ch != '\n' && ch != '\r' {
+                    scalar_col = scalar_col.saturating_add(1);
+                    utf16_col = utf16_col.saturating_add(ch.len_utf16() as u32);
+                }
+            }
+        }
         Ok(Self {
             id,
             name,
             text,
             line_starts,
+            is_ascii,
+            checkpoints,
         })
     }
 
@@ -145,7 +183,11 @@ impl SourceFile {
     /// Returns `None` if the offset is out of bounds or not on a char boundary.
     pub fn line_col(&self, byte_offset: u32) -> Option<LineCol> {
         let (line, prefix) = self.line_prefix(byte_offset)?;
-        let column = count_columns(prefix, |_| 1);
+        let column = if self.is_ascii {
+            prefix.len() as u32
+        } else {
+            self.column_from_prefix(line, prefix, false)
+        };
         Some(LineCol {
             line: u32::try_from(line).ok()?.checked_add(1)?,
             column: column.checked_add(1)?,
@@ -157,10 +199,44 @@ impl SourceFile {
     /// Returns `None` if the offset is out of bounds or not on a char boundary.
     pub fn utf16_position(&self, byte_offset: u32) -> Option<Utf16Position> {
         let (line, prefix) = self.line_prefix(byte_offset)?;
+        let character = if self.is_ascii {
+            prefix.len() as u32
+        } else {
+            self.column_from_prefix(line, prefix, true)
+        };
         Some(Utf16Position {
             line: u32::try_from(line).ok()?,
-            character: count_columns(prefix, |c| c.len_utf16() as u32),
+            character,
         })
+    }
+
+    fn column_from_prefix(&self, line: usize, prefix: &str, utf16: bool) -> u32 {
+        let line_start = self.line_starts[line];
+        let target_end = line_start.saturating_add(prefix.len() as u32);
+        if !self.checkpoints.is_empty() {
+            let idx = self
+                .checkpoints
+                .partition_point(|&(off, _, _)| off <= target_end);
+            if idx > 0 {
+                let (cp_off, cp_scalar, cp_utf16) = self.checkpoints[idx - 1];
+                if cp_off >= line_start {
+                    let rel = (cp_off - line_start) as usize;
+                    let base = if utf16 { cp_utf16 } else { cp_scalar };
+                    let tail = &prefix[rel..];
+                    let extra = if utf16 {
+                        count_columns(tail, |c| c.len_utf16() as u32)
+                    } else {
+                        count_columns(tail, |_| 1)
+                    };
+                    return base.saturating_add(extra);
+                }
+            }
+        }
+        if utf16 {
+            count_columns(prefix, |c| c.len_utf16() as u32)
+        } else {
+            count_columns(prefix, |_| 1)
+        }
     }
 
     /// Returns the text covered by `span`, validating source id, bounds and
@@ -464,5 +540,71 @@ mod tests {
 
         let names: Vec<&str> = map.iter().map(SourceFile::name).collect();
         assert_eq!(names, ["lines.qasm"]);
+    }
+
+    #[test]
+    fn long_single_line_ascii_and_unicode_positions_match_naive() {
+        // Pure ASCII long line (uses O(1) fast path).
+        let ascii = "cx q[0], q[1]; ".repeat(400);
+        let f_ascii = SourceFile::new(SourceId::ROOT, "ascii.qasm", ascii.clone()).unwrap();
+        for off in (0..=ascii.len()).step_by(97) {
+            assert_eq!(
+                f_ascii.utf16_position(off as u32),
+                Some(Utf16Position {
+                    line: 0,
+                    character: off as u32
+                })
+            );
+            assert_eq!(
+                f_ascii.line_col(off as u32),
+                Some(LineCol {
+                    line: 1,
+                    column: off as u32 + 1
+                })
+            );
+        }
+
+        // Mixed Unicode long line with 2-byte (`α`) and 4-byte (`🚀`, 2 UTF-16 units) chars
+        // spanning multiple checkpoint strides, followed by a second line.
+        let mut uni = "aα🚀b".repeat(300);
+        uni.push('\n');
+        uni.push_str(&"🚀βx".repeat(200));
+        let f_uni = SourceFile::new(SourceId::ROOT, "uni.qasm", uni.clone()).unwrap();
+        let mut line = 0u32;
+        let mut scalar_col = 0u32;
+        let mut utf16_col = 0u32;
+        for (byte_off, ch) in uni.char_indices() {
+            assert_eq!(
+                f_uni.line_col(byte_off as u32),
+                Some(LineCol {
+                    line: line + 1,
+                    column: scalar_col + 1
+                }),
+                "line_col mismatch at byte {byte_off}"
+            );
+            assert_eq!(
+                f_uni.utf16_position(byte_off as u32),
+                Some(Utf16Position {
+                    line,
+                    character: utf16_col
+                }),
+                "utf16_position mismatch at byte {byte_off}"
+            );
+            if ch == '\n' {
+                line += 1;
+                scalar_col = 0;
+                utf16_col = 0;
+            } else {
+                scalar_col += 1;
+                utf16_col += ch.len_utf16() as u32;
+            }
+        }
+        assert_eq!(
+            f_uni.utf16_position(uni.len() as u32),
+            Some(Utf16Position {
+                line,
+                character: utf16_col
+            })
+        );
     }
 }

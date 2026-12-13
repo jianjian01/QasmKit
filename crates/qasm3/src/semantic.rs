@@ -8,7 +8,7 @@ use crate::{
     expand::{ExpansionOutput, Item, expand_with_id},
     stdlib::{self, StandardGate},
 };
-use qasmkit_common::{Diagnostic, IncludeResolver, NoopIncludeResolver, Span};
+use qasmkit_common::{Diagnostic, IncludeResolver, NoopIncludeResolver, Span, UnsignedInt};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod control;
@@ -23,6 +23,7 @@ pub use places::{BroadcastPlan, Place, View};
 pub use subroutines::{ResolvedArrayDims, RoutineParam, RoutineSignature};
 pub use timing::{
     CalibrationKind, DurationUnit, DurationValue, OpaqueCalibration, OpaqueDirective,
+    StretchConstraint,
 };
 
 /// Index into a single analysis result's declaration table.
@@ -142,6 +143,7 @@ pub struct ResolvedProgram {
     pub globals: Vec<SymbolId>,
     views: HashMap<(usize, ExprId), View>,
     values: HashMap<(usize, ExprId), Value>,
+    wide_bitstrings: HashMap<(usize, ExprId), UnsignedInt>,
     /// Definitions in registration order.
     pub symbols: Vec<Symbol>,
     /// Successfully bound uses.
@@ -160,6 +162,8 @@ pub struct ResolvedProgram {
     pub calibrations: Vec<OpaqueCalibration>,
     /// Retained pragmas and annotations.
     pub directives: Vec<OpaqueDirective>,
+    /// Scheduling constraints attached to initialized `stretch` declarations.
+    pub stretch_constraints: Vec<StretchConstraint>,
     /// True if any timing type, literal, `delay`, `box`, or `durationof` was used.
     pub timing_used: bool,
 }
@@ -178,6 +182,10 @@ impl VerifiedProgram {
     /// Inferred value and compile-time payload, when evaluated.
     pub fn value(&self, instance: usize, id: ExprId) -> Option<Value> {
         self.resolved.values.get(&(instance, id)).copied()
+    }
+    /// Arbitrary-width constant value for a bitstring literal wider than 128 bits.
+    pub fn wide_bitstring(&self, instance: usize, id: ExprId) -> Option<&UnsignedInt> {
+        self.resolved.wide_bitstrings.get(&(instance, id))
     }
     /// Program outputs under the explicit or implicit output convention.
     pub fn outputs(&self) -> &[SymbolId] {
@@ -498,6 +506,9 @@ impl Checker<'_> {
         }
     }
     fn runtime_check(&mut self, span: Span, kind: RuntimeCheckKind) {
+        if !self.spend(span, 1) {
+            return;
+        }
         let r = self.resolved.runtime_checks.try_reserve(1);
         if self.allocate(span, r) {
             self.resolved.runtime_checks.push(RuntimeCheck {

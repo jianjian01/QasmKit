@@ -249,7 +249,7 @@ pub(super) fn parse_duration_literal(raw: &str) -> Result<DurationValue, &'stati
         )
     } else {
         let scale = 10i128
-            .checked_pow(u32::try_from(-total_exp).map_err(|_| "duration exponent overflow")?)
+            .checked_pow(total_exp.unsigned_abs())
             .ok_or("duration precision overflow")?;
         (significand, scale)
     };
@@ -289,6 +289,19 @@ pub struct OpaqueDirective {
     pub is_pragma: bool,
 }
 
+/// Stretch lower-bound / scheduling constraint bound to a declared `stretch` symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StretchConstraint {
+    /// Source occurrence.
+    pub instance: usize,
+    /// Declared `stretch` symbol.
+    pub symbol: SymbolId,
+    /// Initializer expression defining the stretch relation.
+    pub expr: ExprId,
+    /// Declaration span.
+    pub span: Span,
+}
+
 impl Checker<'_> {
     pub(super) fn timing_unary(
         &mut self,
@@ -307,8 +320,9 @@ impl Checker<'_> {
                 }
             }
             ("-", Value::Stretch) => {
-                self.error(span, "stretch duration cannot be negated");
-                Ok(Value::Error)
+                self.resolved.timing_used = true;
+                self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
+                Ok(Value::Stretch)
             }
             _ => Err("invalid unary operator for timing value"),
         }
@@ -333,16 +347,13 @@ impl Checker<'_> {
             match (op, left, right) {
                 ("+" | "-", Stretch, Stretch)
                 | ("+" | "-", Stretch, Duration(_))
-                | ("+", Duration(_), Stretch) => {
+                | ("+" | "-", Duration(_), Stretch) => {
                     self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
                     return Ok(Stretch);
                 }
                 ("*", Stretch, other) | ("*", other, Stretch) => match other.promoted() {
-                    Int(Some(k)) if k < 0 => {
-                        return Err("stretch cannot be scaled by a negative factor");
-                    }
-                    Real(Some(k)) if k < 0.0 => {
-                        return Err("stretch cannot be scaled by a negative factor");
+                    Real(Some(k)) if !k.is_finite() => {
+                        return Err("non-finite stretch scale factor");
                     }
                     Int(_) | Real(_) => {
                         self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
@@ -352,8 +363,12 @@ impl Checker<'_> {
                     _ => return Err("stretch can only be scaled by a numeric value"),
                 },
                 ("/", Stretch, other) => match other.promoted() {
-                    Int(Some(k)) if k <= 0 => return Err("stretch divisor must be positive"),
-                    Real(Some(k)) if k <= 0.0 => return Err("stretch divisor must be positive"),
+                    Int(Some(0)) | Real(Some(0.0)) => {
+                        return Err("division by zero");
+                    }
+                    Real(Some(k)) if !k.is_finite() => {
+                        return Err("non-finite stretch divisor");
+                    }
                     Int(_) | Real(_) => {
                         self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
                         return Ok(Stretch);
@@ -469,6 +484,50 @@ impl Checker<'_> {
         }
     }
 
+    fn stretch_is_strictly_negative(&self, id: ExprId, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match &self.program.exprs[id.0].kind {
+            Expr::Paren(inner) => self.stretch_is_strictly_negative(*inner, depth + 1),
+            Expr::Unary { op, value } if op == "-" => {
+                !self.stretch_is_strictly_negative(*value, depth + 1)
+                    && matches!(
+                        self.resolved.values.get(&(self.instance, *value)),
+                        Some(Value::Stretch)
+                    )
+            }
+            Expr::Binary { op, left, right } if op == "*" => {
+                let lv = self.resolved.values.get(&(self.instance, *left)).copied();
+                let rv = self.resolved.values.get(&(self.instance, *right)).copied();
+                let is_neg_scalar = |v: Option<Value>| match v.map(Value::promoted) {
+                    Some(Value::Int(Some(k))) => k < 0,
+                    Some(Value::Real(Some(k))) => k < 0.0,
+                    _ => false,
+                };
+                (is_neg_scalar(lv)
+                    && matches!(rv, Some(Value::Stretch))
+                    && !self.stretch_is_strictly_negative(*right, depth + 1))
+                    || (is_neg_scalar(rv)
+                        && matches!(lv, Some(Value::Stretch))
+                        && !self.stretch_is_strictly_negative(*left, depth + 1))
+            }
+            Expr::Binary { op, left, right } if op == "/" => {
+                let lv = self.resolved.values.get(&(self.instance, *left)).copied();
+                let rv = self.resolved.values.get(&(self.instance, *right)).copied();
+                let is_neg_scalar = match rv.map(Value::promoted) {
+                    Some(Value::Int(Some(k))) => k < 0,
+                    Some(Value::Real(Some(k))) => k < 0.0,
+                    _ => false,
+                };
+                is_neg_scalar
+                    && matches!(lv, Some(Value::Stretch))
+                    && !self.stretch_is_strictly_negative(*left, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn check_duration_arg(&mut self, id: ExprId, allow_stretch: bool) {
         self.resolved.timing_used = true;
         let span = self.program.exprs[id.0].span;
@@ -478,7 +537,11 @@ impl Checker<'_> {
             }
             Value::Duration(_) => {}
             Value::Stretch if allow_stretch => {
-                self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
+                if self.stretch_is_strictly_negative(id, 0) {
+                    self.error(span, "stretch duration cannot be negative");
+                } else {
+                    self.runtime_check(span, RuntimeCheckKind::TimingSchedule);
+                }
             }
             Value::Stretch => {
                 self.error(span, "stretch duration is not allowed here");
@@ -500,41 +563,49 @@ impl Checker<'_> {
     pub(super) fn delay_stmt(&mut self, duration: ExprId, operands: &[ExprId], span: Span) {
         self.mark_side_effect();
         self.check_duration_arg(duration, true);
-        let mut views = Vec::new();
+        let mut seen: HashMap<Place, Span> = HashMap::new();
+        let mut any_dynamic = false;
+        let mut valid_count = 0usize;
         for &op in operands {
-            if let Some(v) = self.view(op, true)
-                && self.allocate(span, views.try_reserve(1))
-            {
-                views.push((self.program.exprs[op.0].span, v));
+            let op_span = self.program.exprs[op.0].span;
+            if !self.spend(op_span, 1) {
+                return;
             }
-        }
-        for i in 0..views.len() {
-            for j in (i + 1)..views.len() {
-                if !views[i].1.is_dynamic() && !views[j].1.is_dynamic() {
-                    let mut seen = HashSet::new();
-                    for k in 0..views[i].1.len() {
-                        if let Some(p) = views[i].1.get(k) {
-                            let _ = seen.try_reserve(1);
-                            seen.insert(p);
-                        }
-                    }
-                    for k in 0..views[j].1.len() {
-                        if let Some(p) = views[j].1.get(k)
-                            && seen.contains(&p)
-                        {
+            let Some(v) = self.view(op, true) else {
+                continue;
+            };
+            valid_count += 1;
+            if v.is_dynamic() {
+                any_dynamic = true;
+                continue;
+            }
+            let mut reported = false;
+            for k in 0..v.len() {
+                if !self.spend(op_span, 1) {
+                    return;
+                }
+                if let Some(p) = v.get(k) {
+                    if let Some(&first_span) = seen.get(&p) {
+                        if !reported {
                             self.report(
                                 Diagnostic::error("duplicate qubit in delay statement")
                                     .with_code("Q3B001")
-                                    .with_primary_label(views[j].0, "reuses qubit")
-                                    .with_secondary_label(views[i].0, "first used here"),
+                                    .with_primary_label(op_span, "reuses qubit")
+                                    .with_secondary_label(first_span, "first used here"),
                             );
-                            break;
+                            reported = true;
                         }
+                    } else {
+                        if !self.allocate(op_span, seen.try_reserve(1)) {
+                            return;
+                        }
+                        seen.insert(p, op_span);
                     }
-                } else {
-                    self.runtime_check(views[j].0, RuntimeCheckKind::Distinct);
                 }
             }
+        }
+        if any_dynamic && valid_count > 1 {
+            self.runtime_check(span, RuntimeCheckKind::Distinct);
         }
     }
 
@@ -627,6 +698,10 @@ impl Checker<'_> {
             );
         }
         // Check header arguments in an isolated scope so parameter names don't pollute global scope.
+        let r = self.scopes.try_reserve(1);
+        if !self.allocate(span, r) {
+            return;
+        }
         self.scopes.push(HashMap::new());
         for arg in args {
             match arg {
@@ -652,6 +727,10 @@ impl Checker<'_> {
             match &self.program.exprs[op.0].kind {
                 Expr::Hardware(raw) => {
                     if let Ok(addr) = raw[1..].parse::<u64>() {
+                        if !self.allocate(op_span, seen_phys.try_reserve(1)) {
+                            self.scopes.pop();
+                            return;
+                        }
                         if !seen_phys.insert(addr) {
                             self.error(op_span, "duplicate physical qubit in defcal header");
                         }

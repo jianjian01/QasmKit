@@ -2,6 +2,10 @@
 name = "qasmkit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust OpenQASM 2 and OpenQASM 3 frontend, circuit IR, and compiler infrastructure"
 
 [dependencies]
 qasmkit-common.workspace = true
@@ -30,6 +34,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "Apache-2.0"
 repository = "https://github.com/jianjian01/QasmKit"
 

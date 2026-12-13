@@ -12,6 +12,7 @@ impl<'a> Lower<'a> {
         let Some(val) = self.value(init_id) else {
             return Err(unsupported(s, "non-constant classical bit initializer"));
         };
+        let unwrapped = self.unwrap_paren(init_id);
         let is_zero = matches!(
             val,
             Value::Int(Some(0))
@@ -19,7 +20,11 @@ impl<'a> Lower<'a> {
                 | Value::Bool(Some(false))
                 | Value::SizedInt { value: Some(0), .. }
                 | Value::BitString { value: 0, .. }
-        );
+        ) || (matches!(val, Value::Bits { .. })
+            && self
+                .source
+                .wide_bitstring(self.instance, unwrapped)
+                .is_some_and(UnsignedInt::is_zero));
         if !is_zero {
             return Err(unsupported(
                 s,
@@ -46,10 +51,13 @@ impl<'a> Lower<'a> {
         depth: usize,
         s: Span,
     ) -> Result<()> {
-        let (var, rhs_value, swap) = self.extract_condition(cond_id)?;
+        if self.ops == 0 {
+            return Err(Diagnostic::error("lowered instruction limit exceeded")
+                .with_code("Q3R001")
+                .with_primary_label(s, "operation budget exhausted"));
+        }
+        let (var, rhs_uint, swap) = self.extract_condition(cond_id)?;
         let lhs = self.expr(ExprNode::Var(var, s))?;
-        let rhs_uint = UnsignedInt::from_decimal_str(&rhs_value.to_string())
-            .ok_or_else(|| unsupported(s, "invalid unsigned condition constant"))?;
         let rhs = self.expr(ExprNode::UnsignedInt(rhs_uint, s))?;
         let cond_expr = self.expr(ExprNode::Binary {
             op: ir::BinaryOp::Eq,
@@ -150,23 +158,28 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn const_u128(&self, id: ExprId) -> Option<u128> {
-        match self.value(id)? {
+    fn const_unsigned(&self, id: ExprId) -> Option<UnsignedInt> {
+        let unwrapped = self.unwrap_paren(id);
+        if let Some(wide) = self.source.wide_bitstring(self.instance, unwrapped) {
+            return wide.try_clone().ok();
+        }
+        let n = match self.value(id)? {
             Value::Int(Some(n)) | Value::UInt(Some(n)) | Value::SizedInt { value: Some(n), .. }
                 if n >= 0 =>
             {
-                Some(n as u128)
+                n as u128
             }
             Value::BitString {
                 value,
                 scalar: false,
                 ..
-            } => Some(value),
-            _ => None,
-        }
+            } => value,
+            _ => return None,
+        };
+        UnsignedInt::from_decimal_str(&n.to_string())
     }
 
-    fn extract_condition(&self, cond_id: ExprId) -> Result<(ir::VarId, u128, bool)> {
+    fn extract_condition(&self, cond_id: ExprId) -> Result<(ir::VarId, UnsignedInt, bool)> {
         let cond_id = self.unwrap_paren(cond_id);
         let node = &self.program().exprs[cond_id.0];
         let s = node.span;
@@ -175,9 +188,9 @@ impl<'a> Lower<'a> {
                 if let Some((var, width, layout)) = self.whole_bitreg(*value) {
                     self.check_reg_ready(layout, width, s)?;
                     if width == 1 {
-                        return Ok((var, 1, false));
+                        return Ok((var, UnsignedInt::from(1u64), false));
                     }
-                    return Ok((var, 0, true));
+                    return Ok((var, UnsignedInt::from(0u64), true));
                 }
                 Err(unsupported(
                     s,
@@ -188,7 +201,7 @@ impl<'a> Lower<'a> {
                 let swap = op == "!=";
                 for (reg_expr, val_expr) in [(*left, *right), (*right, *left)] {
                     if let Some((var, width, layout)) = self.whole_bitreg(reg_expr)
-                        && let Some(k) = self.const_u128(val_expr)
+                        && let Some(k) = self.const_unsigned(val_expr)
                     {
                         self.check_reg_ready(layout, width, s)?;
                         return Ok((var, k, swap));

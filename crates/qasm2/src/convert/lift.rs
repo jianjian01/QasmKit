@@ -298,6 +298,7 @@ struct Lifter<'a> {
     ir: &'a VerifiedIr,
     options: &'a FromIrOptions,
     sorted_qregs: Vec<RegInterval>,
+    std_gate_names: HashMap<StandardGate, String>,
     statements: Budget,
     work: Budget,
     barrier_bits: Budget,
@@ -361,6 +362,7 @@ pub fn from_ir(ir: &VerifiedIr, options: &FromIrOptions) -> LiftResult<FromIrOut
         ir,
         options,
         sorted_qregs: Vec::new(),
+        std_gate_names: HashMap::new(),
         statements: Budget::new(ConversionLimitKind::Statements, options.max_statements),
         work: Budget::new(ConversionLimitKind::Work, options.max_work),
         barrier_bits: Budget::new(
@@ -392,12 +394,15 @@ impl<'a> Lifter<'a> {
                     continue;
                 };
                 let std_gate = StandardGate::ALL[i];
-                if let Some(decl) = synthesize_standard_gate(
+                if let Some(mut decl) = synthesize_standard_gate(
                     std_gate,
                     self.options.u_convention,
                     &mut self.work,
                     span,
                 )? {
+                    if let Some(alias) = self.std_gate_names.get(&std_gate) {
+                        decl.name = ident(&mut self.work, alias, span)?;
+                    }
                     let cost = 1usize.saturating_add(decl.body.len());
                     debit(&mut self.statements, cost, span)?;
                     debit(&mut self.work, cost, span)?;
@@ -406,8 +411,10 @@ impl<'a> Lifter<'a> {
             }
         }
 
-        // 2. Quantum register declarations.
-        for reg in self.ir.qregs() {
+        // 2. Quantum register declarations in global offset order so re-lowering
+        //    preserves global qubit indices.
+        for interval in &self.sorted_qregs {
+            let reg = &self.ir.qregs()[interval.reg_idx];
             debit(&mut self.statements, 1, reg.span)?;
             debit(&mut self.work, 1, reg.span)?;
             push(
@@ -465,6 +472,25 @@ impl<'a> Lifter<'a> {
             &entry_phase,
             "dropped uncontrolled global phase in entry block",
         )?;
+
+        // Ensure 0..num_qubits has no uncovered gaps or trailing bare qubits that
+        // would silently compact widths or shift global indices on re-lowering.
+        let mut cursor = 0u32;
+        for interval in &self.sorted_qregs {
+            if interval.offset > cursor {
+                return Err(FromIrError::UncoveredQubit {
+                    qubit: QubitId::new(cursor),
+                    span: Span::DUMMY,
+                });
+            }
+            cursor = interval.end;
+        }
+        if cursor < self.ir.num_qubits() {
+            return Err(FromIrError::UncoveredQubit {
+                qubit: QubitId::new(cursor),
+                span: Span::DUMMY,
+            });
+        }
 
         Ok(q::Program::new(
             Some(q::VersionHeader {
@@ -706,18 +732,50 @@ impl<'a> Lifter<'a> {
             }
         }
 
+        let mut allocated: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (i, slot) in refs.iter().enumerate() {
             let Some(&span) = slot.as_ref() else {
                 continue;
             };
-            let name = StandardGate::ALL[i].canonical_name();
+            let std_gate = StandardGate::ALL[i];
+            let name = std_gate.canonical_name();
             debug_assert!(q::is_valid_ident(name));
             if let Some(&prev) = global_names.get(name) {
-                return Err(FromIrError::NameConflict {
-                    name: copy_text(&mut self.work, name, span)?,
-                    span,
-                    previous: Some(prev),
-                });
+                if !self.options.synthesize_standard_gate_defs {
+                    return Err(FromIrError::NameConflict {
+                        name: copy_text(&mut self.work, name, span)?,
+                        span,
+                        previous: Some(prev),
+                    });
+                }
+                let mut suffix = 0usize;
+                let alias = loop {
+                    let candidate = if suffix == 0 {
+                        format!("qasmkit_{name}")
+                    } else {
+                        format!("qasmkit_{name}_{suffix}")
+                    };
+                    debit(&mut self.work, candidate.len().saturating_add(1), span)?;
+                    if !global_names.contains_key(candidate.as_str())
+                        && !allocated.contains(candidate.as_str())
+                    {
+                        break candidate;
+                    }
+                    suffix = suffix
+                        .checked_add(1)
+                        .ok_or(FromIrError::InternalInvariant {
+                            detail: "synthesized gate name suffix overflow",
+                            span,
+                        })?;
+                };
+                allocated
+                    .try_reserve(1)
+                    .map_err(|_| FromIrError::AllocationFailed { span })?;
+                allocated.insert(alias.clone());
+                self.std_gate_names
+                    .try_reserve(1)
+                    .map_err(|_| FromIrError::AllocationFailed { span })?;
+                self.std_gate_names.insert(std_gate, alias);
             }
         }
 
@@ -919,12 +977,12 @@ impl<'a> Lifter<'a> {
                                     for &t in targets {
                                         qargs.push(formal_arg(&mut self.work, t)?);
                                     }
+                                    let gate_name = self
+                                        .std_gate_names
+                                        .get(&std_gate)
+                                        .map_or_else(|| std_gate.canonical_name(), String::as_str);
                                     q::GateOp::GateCall(q::GateCallOp {
-                                        name: ident(
-                                            &mut self.work,
-                                            std_gate.canonical_name(),
-                                            *op_span,
-                                        )?,
+                                        name: ident(&mut self.work, gate_name, *op_span)?,
                                         has_param_parens: !lifted_params.is_empty(),
                                         params: lifted_params,
                                         qubits: qargs,
@@ -1146,8 +1204,12 @@ impl<'a> Lifter<'a> {
                     }
                     GateTarget::Standard(std_gate) => {
                         self.record_standard_residual(std_gate, params, phase, *span)?;
+                        let gate_name = self
+                            .std_gate_names
+                            .get(&std_gate)
+                            .map_or_else(|| std_gate.canonical_name(), String::as_str);
                         q::QOp::GateCall(q::GateCallOp {
-                            name: ident(&mut self.work, std_gate.canonical_name(), *span)?,
+                            name: ident(&mut self.work, gate_name, *span)?,
                             has_param_parens: !lifted_params.is_empty(),
                             params: lifted_params,
                             qubits: qargs,
