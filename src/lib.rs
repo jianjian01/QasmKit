@@ -8,7 +8,7 @@
 //! - **Panic-free parsing & error recovery**: arbitrary malformed input produces
 //!   structured diagnostics and partial ASTs instead of panicking.
 //! - **No filesystem coupling**: `include` resolution is injected via
-//!   [`common::IncludeResolver`], with embedded `qelib1.inc` presets ready for
+//!   [`common::IncludeResolver`], with embedded `qelib1.inc` and `stdgates.inc` support for
 //!   WASM, FFI, and sandboxed hosts.
 //! - **Owned value semantics**: public ASTs, resolved programs, diagnostics, and
 //!   options avoid borrowed lifetimes for clean PyO3 / WASM / C ABI bindings.
@@ -23,7 +23,11 @@
 //!   embedded `qelib1.inc`, semantic analyzer, broadcast expansion, builder, and
 //!   canonical strict OpenQASM 2.0 emitter),
 //!   with IR conversion via [`qasm2::to_ir`] and [`qasm2::from_ir`].
-//! - [`qasm3`]: reserved crate for the upcoming OpenQASM 3 frontend.
+//! - [`qasm3`]: complete OpenQASM 3.0 and 3.1 frontend (lossless lexer,
+//!   recoverable parser, include expansion, embedded `stdgates.inc`, classical
+//!   types/arrays/control-flow, subroutines, timing, calibration boundaries,
+//!   builder, and canonical emitter), with checked IR conversion via
+//!   [`qasm3::to_ir`] and [`qasm3::from_ir`].
 //!
 //! For ideal CPU simulation, Pauli expectation values, and Clifford stabilizer
 //! sampling, the workspace also provides the standalone `qasmkit-sim` crate
@@ -125,5 +129,5 @@ pub use qasmkit_common as common;
 pub use qasmkit_ir as ir;
 /// OpenQASM 2 frontend (lexer, parser, expander, semantic analyzer, builder, emitter, and IR conversion).
 pub use qasmkit_qasm2 as qasm2;
-/// OpenQASM 3 frontend (reserved for upcoming implementation).
+/// OpenQASM 3 circuit frontend.
 pub use qasmkit_qasm3 as qasm3;

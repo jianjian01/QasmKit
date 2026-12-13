@@ -76,6 +76,7 @@ name = "qasmkit-qasm3"
 version = "0.1.0"
 dependencies = [
  "qasmkit-common",
+ "qasmkit-ir",
 ]
 
 [[package]]
