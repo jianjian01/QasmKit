@@ -444,7 +444,7 @@ impl IrProgram {
     }
 
     /// Fallibly clones the entire program without aborting on allocation failure.
-    pub(crate) fn try_clone(&self) -> Result<Self, TryReserveError> {
+    pub fn try_clone(&self) -> Result<Self, TryReserveError> {
         Ok(Self {
             num_qubits: self.num_qubits,
             qregs: try_clone_vec(&self.qregs, try_clone_qreg)?,

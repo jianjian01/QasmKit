@@ -17,6 +17,14 @@ pub struct VerifiedIr {
 }
 
 impl VerifiedIr {
+    /// Copies the verified program and its cached capabilities using fallible allocation.
+    pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        Ok(Self {
+            program: self.program.try_clone()?,
+            capabilities: self.capabilities,
+        })
+    }
+
     /// Borrows the underlying verified [`IrProgram`].
     pub fn program(&self) -> &IrProgram {
         &self.program

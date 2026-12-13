@@ -250,6 +250,8 @@ fn validate_checks_without_cloning_and_matches_into_verified() {
 
     let verified = p.clone().into_verified(&VerifyOptions::default()).unwrap();
     assert_eq!(verified.capabilities(), caps);
+    assert_eq!(verified.try_clone().unwrap(), verified);
+    assert_eq!(p.try_clone().unwrap(), p);
     assert_eq!(
         p.verify(&VerifyOptions::default()).unwrap().program(),
         verified.program()
