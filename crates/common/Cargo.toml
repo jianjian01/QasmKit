@@ -3,8 +3,13 @@ name = "qasmkit-common"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Shared source, diagnostic and include types for QasmKit"
+readme = "README.md"
+documentation = "https://docs.rs/qasmkit-common"
+keywords = ["openqasm", "qasm", "diagnostics", "include-resolver", "source-map"]
+categories = ["development-tools", "parser-implementations"]
 
 [dependencies]

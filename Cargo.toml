@@ -3,9 +3,14 @@ name = "qasmkit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Pure-Rust OpenQASM 2 and OpenQASM 3 frontend, circuit IR, and compiler infrastructure"
+readme = "README.md"
+documentation = "https://docs.rs/qasmkit"
+keywords = ["openqasm", "qasm", "quantum", "compiler", "parser"]
+categories = ["compilers", "parser-implementations", "science::quantum-computing"]
 
 [dependencies]
 qasmkit-common.workspace = true
@@ -36,6 +41,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
+authors = ["健健 <jianjian001@outlook.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/jianjian01/QasmKit"
 

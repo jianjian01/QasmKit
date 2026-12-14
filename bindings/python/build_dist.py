@@ -19,7 +19,6 @@ def main(args: list[str]) -> int:
     sources = {
         BINDING / "LICENSE": ROOT / "LICENSE",
         BINDING / "LICENSE-UNICODE": ROOT / "crates/qasm3/src/lexer/LICENSE-UNICODE",
-        BINDING / "python.md": ROOT / "docs/python.md",
     }
     for guide in (BINDING / "python/qasmkit/guides").glob("*.md"):
         sources[guide] = ROOT / "docs" / guide.name

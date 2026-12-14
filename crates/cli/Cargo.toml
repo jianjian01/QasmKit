@@ -3,9 +3,14 @@ name = "qasmkit-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Command-line tools for checking, inspecting, sampling and transforming OpenQASM 2 and 3 circuits"
+readme = "README.md"
+documentation = "https://github.com/jianjian01/QasmKit/blob/main/docs/cli.md"
+keywords = ["openqasm", "qasm", "quantum", "cli", "compiler"]
+categories = ["command-line-utilities", "compilers", "science::quantum-computing"]
 
 [[bin]]
 name = "qasmkit"

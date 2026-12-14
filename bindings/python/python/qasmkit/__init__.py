@@ -215,7 +215,25 @@ def loads_circuit(
     source_id: str = "main.qasm", includes: Mapping[str, str] | None = None,
     dynamic_qubit_indices: bool = False,
 ) -> Circuit:
-    """Verify OpenQASM text and lower it directly to a verified Circuit."""
+    """Verify OpenQASM text and lower it directly to a verified Circuit.
+
+    Args:
+        source: Root source text.
+        version: "auto" for header detection, or "2.0", "3.0" or "3.1".
+        filename: Root display name for diagnostics.
+        source_id: Root virtual path for include resolution.
+        includes: Mapping of virtual paths to source text.
+        dynamic_qubit_indices: Permit runtime qubit indices in OpenQASM 3.
+
+    Returns:
+        A verified Circuit.
+
+    Raises:
+        QasmError: If verification fails.
+        CircuitError: If lowering to IR fails.
+        TypeError: If an argument has the wrong type.
+        ValueError: If options, input sizes, or lowering limits are invalid.
+    """
     return loads(
         source, version=version, filename=filename, source_id=source_id,
         includes=includes, dynamic_qubit_indices=dynamic_qubit_indices,
@@ -227,7 +245,26 @@ def load_circuit(
     source_id: str = "main.qasm", includes: Mapping[str, str] | None = None,
     dynamic_qubit_indices: bool = False,
 ) -> Circuit:
-    """Read, verify, and lower one UTF-8 OpenQASM file directly to a verified Circuit."""
+    """Read, verify, and lower one UTF-8 OpenQASM file directly to a verified Circuit.
+
+    Args:
+        path: Root file. Its absolute path is used for diagnostics.
+        version: "auto" for header detection, or "2.0", "3.0" or "3.1".
+        source_id: Virtual root path, independent of the disk path.
+        includes: Virtual paths mapped to text, even for adjacent files.
+        dynamic_qubit_indices: Permit runtime qubit indices in OpenQASM 3.
+
+    Returns:
+        A verified Circuit.
+
+    Raises:
+        OSError: If the root file cannot be read.
+        UnicodeDecodeError: If the root file contains invalid UTF-8.
+        QasmError: If verification fails.
+        CircuitError: If lowering to IR fails.
+        TypeError: If an argument has the wrong type.
+        ValueError: If options, sizes, or lowering limits are invalid.
+    """
     return load(
         path, version=version, source_id=source_id, includes=includes,
         dynamic_qubit_indices=dynamic_qubit_indices,

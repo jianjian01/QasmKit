@@ -1,6 +1,6 @@
 # Python 教程：复用 OpenQASM 前端与运行电路
 
-使用启用 GIL 的 CPython 3.11 及以上版本，可以检查、规范化和采样 OpenQASM 2.0、3.0、3.1。安装匹配平台的本地 wheel 后无需 Rust、NumPy 或量子 SDK。当前未发布 PyPI 包，已在 macOS arm64 上从解包的源码包（sdist）离线重建 wheel。尚未验证 free-threaded Python。
+使用启用 GIL 的 CPython 3.11 及以上版本，可以检查、规范化和采样 OpenQASM 2.0、3.0、3.1。安装匹配平台的 wheel 后无需 Rust、NumPy 或量子 SDK。尚未验证 free-threaded Python。
 
 本教程先介绍如何给自己的 SDK 和编辑器接入前端，再演示 Bell 态、多文件项目和诊断定位。每段 Python 示例都能单独运行。根据手头的输入选择入口。
 
@@ -16,7 +16,15 @@
 
 ## 安装 Python 包
 
-### 已有 wheel
+### 从 PyPI 安装
+
+```sh
+python -m pip install qasmkit
+```
+
+预发布版本使用 `python -m pip install --pre qasmkit`。安装完成后，可以运行 `python -I -c "import qasmkit; print(qasmkit.__version__, qasmkit.__file__)"` 检查安装的解释器和版本。
+
+### 从本地 wheel 安装
 
 在已激活的虚拟环境中执行以下命令，把 `wheelhouse` 换成存放当前平台 wheel 的目录。包名中的 `cp311-abi3` 表示扩展使用从 CPython 3.11 开始的稳定 ABI。操作系统和 CPU 架构仍需匹配。
 
@@ -27,7 +35,7 @@ python -I -c "import qasmkit; print(qasmkit.__version__, qasmkit.__file__)"
 
 安装完成后，把任一 Python 示例保存为 `demo.py`，运行 `python demo.py`。如果遇到 `ModuleNotFoundError`，用 `python -m pip show qasmkit` 检查该解释器中的安装位置，避免把脚本命名为 `qasmkit.py`。
 
-在交互式环境里导入 `qasmkit` 后，可以用 `help(qasmkit.analyze)` 或 `help(qasmkit.Circuit.sample)` 查看参数、返回值与异常。安装包也附带这份教程，可用 `python -c "from importlib.metadata import metadata; print(metadata('qasmkit')['Description'])"` 离线阅读。
+在交互式环境里导入 `qasmkit` 后，可以用 `help(qasmkit.analyze)` 或 `help(qasmkit.Circuit.sample)` 查看参数、返回值与异常。安装包还附带语法、编辑、扩展和编辑器指南，可以离线查阅。
 
 ### 从 Git 源码构建 wheel
 

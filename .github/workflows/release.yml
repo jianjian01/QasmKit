@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tag:
+    name: Check tag version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      python_version: ${{ steps.version.outputs.python_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Require the tag to match Cargo.toml
+        id: version
+        shell: python
+        run: |
+          import os
+          import re
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}":
+              print(f"::error::Tag {tag} does not match workspace version v{version}")
+              raise SystemExit(1)
+
+          # Match maturin's Cargo-semver to PEP 440 conversion for prereleases.
+          m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.?(\d+))?", version)
+          if not m:
+              print(f"::error::Unsupported workspace version format: {version}")
+              raise SystemExit(1)
+          base, pre, num = m.groups()
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          python_version = f"{base}{pre_map[pre]}{num}" if pre else base
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"python_version={python_version}\n")
+
+  verify:
+    name: Full workspace verification
+    needs: tag
+    uses: ./.github/workflows/verify.yml
+
+  rust-crates:
+    name: Package Rust crates
+    needs: [tag, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal
+      - name: Build the crate archives
+        run: |
+          cargo +1.91.0 package --locked --no-verify \
+            -p qasmkit-common -p qasmkit-ir -p qasmkit-qasm2 \
+            -p qasmkit-qasm3 -p qasmkit-sim -p qasmkit -p qasmkit-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-crates
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  publish-crates:
+    name: Publish Rust crates to crates.io
+    needs: [tag, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not set"
+            exit 1
+          fi
+
+          crates=(
+            qasmkit-common
+            qasmkit-ir
+            qasmkit-qasm2
+            qasmkit-qasm3
+            qasmkit-sim
+            qasmkit
+            qasmkit-cli
+          )
+
+          for crate in "${crates[@]}"; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "qasmkit-release-workflow (${GITHUB_REPOSITORY})" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
+            if [ "${status}" = "200" ]; then
+              echo "Skipping ${crate} ${VERSION}: already published on crates.io"
+              continue
+            fi
+
+            echo "Publishing ${crate} ${VERSION}..."
+            cargo +1.91.0 publish -p "${crate}"
+            sleep 15
+          done
+
+  publish-pypi:
+    name: Publish Python package to PyPI
+    needs: [tag, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/qasmkit
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qasmkit-wheel-*
+          merge-multiple: true
+          path: dist/python
+      - name: Verify Python distribution files
+        env:
+          PYTHON_VERSION: ${{ needs.tag.outputs.python_version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet twine
+          python -m twine check dist/python/*
+          test "$(find dist/python -name '*.whl' | wc -l)" -eq 4
+          test "$(find dist/python -name '*.tar.gz' | wc -l)" -eq 1
+          for wheel in dist/python/*.whl; do
+            [[ "$(basename "$wheel")" == "qasmkit-${PYTHON_VERSION}-"* ]] || {
+              echo "::error::Unexpected wheel version: $wheel"
+              exit 1
+            }
+          done
+          test -f "dist/python/qasmkit-${PYTHON_VERSION}.tar.gz"
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/python
+          skip-existing: true
+
+  github-release:
+    name: Publish GitHub release
+    needs: [tag, verify, rust-crates, publish-crates, publish-pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qasmkit-wheel-*
+          merge-multiple: true
+          path: dist/python
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-crates
+          path: dist/crates
+      - name: Verify the release files
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          PYTHON_VERSION: ${{ needs.tag.outputs.python_version }}
+        run: |
+          set -euo pipefail
+          test "$(find dist/python -name '*.whl' | wc -l)" -eq 4
+          test "$(find dist/python -name '*.tar.gz' | wc -l)" -eq 1
+          test "$(find dist/crates -name '*.crate' | wc -l)" -eq 7
+          for wheel in dist/python/*.whl; do
+            [[ "$(basename "$wheel")" == "qasmkit-${PYTHON_VERSION}-"* ]] || {
+              echo "::error::Unexpected wheel version: $wheel"
+              exit 1
+            }
+          done
+          test -f "dist/python/qasmkit-${PYTHON_VERSION}.tar.gz"
+          for crate in dist/crates/*.crate; do
+            [[ "$(basename "$crate")" == *"-${VERSION}.crate" ]] || {
+              echo "::error::Unexpected crate version: $crate"
+              exit 1
+            }
+          done
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find dist -type f | sort)
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            options=()
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "${GITHUB_REF_NAME}" "${files[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "${options[@]}"
+          fi

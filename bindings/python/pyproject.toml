@@ -7,19 +7,32 @@ name = "qasmkit"
 dynamic = ["version"]
 requires-python = ">=3.11"
 description = "Tokenize, parse, analyze, edit and simulate OpenQASM 2.0, 3.0 and 3.1"
-keywords = ["openqasm", "parser", "quantum", "compiler"]
+authors = [{ name = "健健", email = "jianjian001@outlook.com" }]
+keywords = ["openqasm", "qasm", "quantum", "quantum-computing", "compiler", "simulator"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Typing :: Typed",
+    "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
 ]
 license = "Apache-2.0"
-readme = "python.md"
+readme = "README.md"
 license-files = ["LICENSE", "LICENSE-UNICODE"]
 
 [project.urls]
+Homepage = "https://github.com/jianjian01/QasmKit"
 Repository = "https://github.com/jianjian01/QasmKit"
+Documentation = "https://github.com/jianjian01/QasmKit/blob/main/docs/python.md"
+Issues = "https://github.com/jianjian01/QasmKit/issues"
 
 [tool.maturin]
 python-source = "python"

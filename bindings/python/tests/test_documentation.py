@@ -44,14 +44,18 @@ class DocumentationTests(unittest.TestCase):
         self.assertGreater(attempted, 0)
         self.assertEqual(failures, 0)
 
-    def test_tutorial_examples(self):
-        root = Path(__file__).resolve().parents[3]
-        tutorial = root / "docs/python.md"
-        if not tutorial.exists():  # maturin relocates the readme in the sdist.
-            tutorial = root / "python.md"
+    def test_package_readme_examples(self):
+        readme = Path(__file__).resolve().parents[1] / "README.md"
+        if not readme.exists():  # sdist may relocate the readme to the root.
+            readme = Path(__file__).resolve().parents[3] / "README.md"
         text = metadata("qasmkit")["Description"].replace("\r\n", "\n")
-        self.assertEqual(text.strip(), tutorial.read_text(encoding="utf-8").strip())
+        self.assertEqual(text.strip(), readme.read_text(encoding="utf-8").strip())
         self.run_examples(text)
+
+    def test_tutorial_examples(self):
+        tutorial = Path(__file__).resolve().parents[3] / "docs/python.md"
+        if tutorial.exists():
+            self.run_examples(tutorial.read_text(encoding="utf-8"))
 
     def test_installed_guides(self):
         guides = files(q) / "guides"

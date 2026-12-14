@@ -3,9 +3,14 @@ name = "qasmkit-ir"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Quantum circuit intermediate representation and transformations for QasmKit"
+readme = "README.md"
+documentation = "https://docs.rs/qasmkit-ir"
+keywords = ["openqasm", "quantum", "ir", "compiler", "circuit"]
+categories = ["compilers", "science::quantum-computing"]
 
 [dependencies]
 qasmkit-common.workspace = true

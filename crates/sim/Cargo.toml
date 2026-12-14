@@ -3,9 +3,14 @@ name = "qasmkit-sim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "CPU quantum circuit simulation and sampling for QasmKit"
+readme = "README.md"
+documentation = "https://docs.rs/qasmkit-sim"
+keywords = ["openqasm", "quantum", "simulator", "statevector", "stabilizer"]
+categories = ["science::quantum-computing", "simulation"]
 
 [dependencies]
 qasmkit-common.workspace = true
