@@ -579,11 +579,11 @@ fn bad_digit(text: &str, radix: u32) -> Option<usize> {
     let digit = |b: u8| (b as char).is_digit(radix);
     let bytes = text.as_bytes();
     bytes.iter().enumerate().position(|(i, &b)| {
-        !digit(b)
-            && !(b == b'_'
-                && i > 0
-                && digit(bytes[i - 1])
-                && bytes.get(i + 1).is_some_and(|&next| digit(next)))
+        let valid_sep = b == b'_'
+            && i > 0
+            && digit(bytes[i - 1])
+            && bytes.get(i + 1).is_some_and(|&next| digit(next));
+        !(digit(b) || valid_sep)
     })
 }
 

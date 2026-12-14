@@ -16,18 +16,25 @@ cargo vendor --locked --offline "$work/vendor" > "$work/sources.toml"
 export CARGO_HOME="$work/cargo-home"
 repo=$PWD
 cd "$work"
+cli_version=""
 for archive in target/package/qasmkit-*.crate; do
     tar -xzf "$archive" -C vendor
     # Supply the archive digest for Cargo's packaged lockfile check.
     digest=$(shasum -a 256 < "$archive")
     printf '{"files":{},"package":"%s"}\n' "${digest%% *}" \
         > "vendor/$(basename "$archive" .crate)/.cargo-checksum.json"
+    case "$archive" in
+        target/package/qasmkit-cli-*.crate)
+            cli_version=$(basename "$archive" .crate)
+            cli_version=${cli_version#qasmkit-cli-}
+            ;;
+    esac
 done
 # Re-run normal Cargo verification for each package with isolated dependencies.
 for package in qasmkit-common qasmkit-ir qasmkit-qasm2 qasmkit-qasm3 qasmkit-sim qasmkit qasmkit-cli; do
     (cd "$repo" && cargo package --offline --locked --allow-dirty --config "$work/sources.toml" -p "$package")
 done
-cargo install --config "$work/sources.toml" --locked --offline --root "$work/install" qasmkit-cli
+cargo install --config "$work/sources.toml" --locked --offline --root "$work/install" --version "$cli_version" qasmkit-cli
 
 cli="$work/install/bin/qasmkit"
 cat > circuit.qasm <<'QASM'

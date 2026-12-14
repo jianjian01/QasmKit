@@ -197,6 +197,6 @@ jobs:
           path: dist
       - name: Install the same abi3 wheel and run the full suite
         run: |
-          python -m pip install --no-index --find-links dist --only-binary=:all: qasmkit
+          python -m pip install --no-index --pre --find-links dist --only-binary=:all: qasmkit
           python -I -m unittest discover -s bindings/python/tests
           python -I bindings/python/tests/typed_usage.py

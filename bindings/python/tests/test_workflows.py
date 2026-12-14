@@ -149,14 +149,14 @@ class WorkflowTests(unittest.TestCase):
     def test_load_only_reads_root(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "other.qasm"
-            (root.parent / "prep.inc").write_text(GATE, encoding="utf-8")
+            (root.parent / "prep.inc").write_text(GATE, encoding="utf-8", newline="\n")
             for header, version, register, _, missing, _ in DIALECTS:
                 with self.subTest(version=version):
                     source = (
                         f'OPENQASM {header};\ninclude "prep.inc";\n'
                         f'{register}\nprep q[0];'
                     )
-                    root.write_text(source, encoding="utf-8")
+                    root.write_text(source, encoding="utf-8", newline="\n")
                     with self.assertRaises(qasmkit.QasmError) as caught:
                         qasmkit.load(root)
                     self.assertIn(missing, [d.code for d in caught.exception.diagnostics])

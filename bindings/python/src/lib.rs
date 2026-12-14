@@ -582,6 +582,28 @@ fn analyze(
     })
 }
 
+fn pep440_version(version: &str) -> String {
+    let Some((base, pre)) = version.split_once('-') else {
+        return version.to_owned();
+    };
+    for (prefix, tag) in [
+        ("alpha.", "a"),
+        ("alpha", "a"),
+        ("beta.", "b"),
+        ("beta", "b"),
+        ("rc.", "rc"),
+        ("rc", "rc"),
+    ] {
+        if let Some(num) = pre.strip_prefix(prefix)
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{base}{tag}{num}");
+        }
+    }
+    version.to_owned()
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     syntax::register(m)?;
@@ -600,7 +622,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CircuitError", m.py().get_type::<CircuitError>())?;
     m.add("MAX_BYTES", MAX_BYTES)?;
     m.add("MAX_INCLUDES", MAX_INCLUDES)?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))
+    m.add("__version__", pep440_version(env!("CARGO_PKG_VERSION")))
 }
 
 #[cfg(test)]
@@ -661,6 +683,15 @@ mod tests {
                     .is_empty()
             );
         });
+    }
+
+    #[test]
+    fn pep440_version_normalizes_cargo_prereleases() {
+        assert_eq!(pep440_version("0.1.0"), "0.1.0");
+        assert_eq!(pep440_version("0.1.0-alpha.0"), "0.1.0a0");
+        assert_eq!(pep440_version("0.1.0-beta.2"), "0.1.0b2");
+        assert_eq!(pep440_version("0.1.0-rc.1"), "0.1.0rc1");
+        assert_eq!(pep440_version("0.1.0-alpha0"), "0.1.0a0");
     }
 
     #[test]
