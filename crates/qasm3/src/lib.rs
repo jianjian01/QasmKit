@@ -2,14 +2,15 @@
 //!
 //! # Pipeline
 //!
-//! - **Lexing & parsing** ([`lex`], [`parse`], [`parse_with_options`]): retains partial
-//!   syntax, trivia, and exact spans even on invalid input.
+//! - **Lexing & parsing** ([`lex`], [`parse`], [`parse_with_options`]): keeps trivia and
+//!   source spans, and returns partial syntax where error recovery is possible.
 //! - **Include expansion & semantic analysis** ([`expand()`], [`analyze`],
 //!   [`analyze_with_options`], [`analyze_with_id`]): expands includes via
 //!   [`qasmkit_common::IncludeResolver`], resolves embedded `stdgates.inc`, and checks
 //!   declarations, classical types, arrays, control flow, subroutines (`def`/`extern`),
 //!   timing (`duration`/`stretch`/`delay`/`box`/`durationof`), calibration boundaries
-//!   (`defcalgrammar`/`cal`/`defcal`), directives, and circuit semantics. Only
+//!   (`defcalgrammar`/`cal`/`defcal`), directives, and circuit semantics. It keeps
+//!   calibration bodies as opaque text. Only
 //!   [`FullAnalyzeOutput::verified`] certifies successful analysis.
 //! - **Programmatic construction & canonical emission** ([`ProgramBuilder`],
 //!   [`emit()`], [`emit_program_with_options`], [`emit_resolved`]): constructs and

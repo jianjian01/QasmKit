@@ -295,6 +295,14 @@ fn trajectory_limits_accept_exact_estimates_and_reject_one_less() {
 #[test]
 fn reset_without_classical_storage_still_runs_each_trajectory() {
     let (mut b, q, _) = circuit();
+    b.entry()
+        .gate(
+            qasmkit_ir::GateTarget::Standard(qasmkit_ir::StandardGate::X),
+            vec![],
+            &[q],
+            S,
+        )
+        .unwrap();
     b.entry().reset(q, S).unwrap();
     let result = run(b, 9);
     assert!(result.layout.is_empty());

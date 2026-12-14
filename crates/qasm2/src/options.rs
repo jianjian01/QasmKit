@@ -36,6 +36,10 @@ pub struct ParseOptions {
     pub allow_empty_barrier: bool,
     /// Allow single-quoted include paths such as `include 'qelib1.inc';`.
     pub allow_single_quoted_include: bool,
+    /// Maximum lexical items, including comments and excluding whitespace and EOF.
+    /// Analysis shares this budget across the root and newly scanned includes.
+    /// On overflow the offending file is discarded with Q2L010 before parsing.
+    pub max_tokens: usize,
     /// Maximum actual tree depth of a single expression.
     ///
     /// Parsing and derived `Clone` and `PartialEq` on [`crate::ast::Expr`] recurse
@@ -65,6 +69,7 @@ impl ParseOptions {
             allow_unary_plus: true,
             allow_empty_barrier: true,
             allow_single_quoted_include: true,
+            max_tokens: usize::MAX,
             max_expr_depth: Self::DEFAULT_MAX_EXPR_DEPTH,
             max_expr_nodes: Self::DEFAULT_MAX_EXPR_NODES,
         }
@@ -82,6 +87,7 @@ impl ParseOptions {
             allow_unary_plus: false,
             allow_empty_barrier: false,
             allow_single_quoted_include: false,
+            max_tokens: usize::MAX,
             max_expr_depth: Self::DEFAULT_MAX_EXPR_DEPTH,
             max_expr_nodes: Self::DEFAULT_MAX_EXPR_NODES,
         }
@@ -138,6 +144,12 @@ impl ParseOptions {
     /// Sets [`ParseOptions::allow_single_quoted_include`].
     pub const fn with_allow_single_quoted_include(mut self, value: bool) -> Self {
         self.allow_single_quoted_include = value;
+        self
+    }
+
+    /// Sets [`ParseOptions::max_tokens`] (unlimited by default).
+    pub const fn with_max_tokens(mut self, value: usize) -> Self {
+        self.max_tokens = value;
         self
     }
 

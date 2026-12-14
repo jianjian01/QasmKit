@@ -25,8 +25,31 @@ pub(super) fn scalar(text: &str) -> bool {
     )
 }
 
+// A bracket suffix can also be a gate duration until the next token is known.
+pub(super) enum Subscript {
+    One(Selection),
+    Multi(Vec<Selection>),
+}
+
+impl Subscript {
+    pub(super) fn apply(self, base: ExprId) -> Expr {
+        match self {
+            Self::One(selection) => Expr::Index { base, selection },
+            Self::Multi(selections) => Expr::MultiIndex { base, selections },
+        }
+    }
+}
+
 impl Parser<'_> {
     pub(super) fn add_expr(&mut self, start: usize, kind: Expr) -> Parsed<ExprId> {
+        self.push_expr(Node {
+            span: self.range(start),
+            tokens: start..self.end.max(start),
+            kind,
+        })
+    }
+
+    pub(super) fn push_expr(&mut self, node: Node<Expr>) -> Parsed<ExprId> {
         let height = |id: ExprId| self.heights[id.0];
         let selection_height = |selection: &Selection| match selection {
             Selection::Single(id) => height(*id),
@@ -38,7 +61,7 @@ impl Parser<'_> {
                 .max()
                 .unwrap_or(0),
         };
-        let children = match &kind {
+        let children = match &node.kind {
             Expr::Unary { value, .. } | Expr::Paren(value) | Expr::Measure(value) => height(*value),
             Expr::Binary { left, right, .. } => height(*left).max(height(*right)),
             Expr::Call { args, .. } | Expr::Array(args) => {
@@ -59,7 +82,7 @@ impl Parser<'_> {
         if children >= self.options.max_depth {
             self.report(
                 "Q3R001",
-                self.range(start),
+                node.span,
                 "expression height limit exceeded",
                 None,
             );
@@ -77,12 +100,7 @@ impl Parser<'_> {
             .try_reserve(1)
             .map_err(|_| self.limit("syntax allocation failed"))?;
         self.heights.push(children + 1);
-        let span = self.range(start);
-        self.output.program.exprs.push(Node {
-            span,
-            tokens: start..self.end.max(start),
-            kind,
-        });
+        self.output.program.exprs.push(node);
         Ok(id)
     }
 
@@ -337,12 +355,17 @@ impl Parser<'_> {
         depth: usize,
     ) -> Parsed<ExprId> {
         while self.text() == "[" {
-            let open = self.bump()?;
-            let selection = self.selection(depth)?;
-            let kind = if !matches!(selection, Selection::Set(_))
-                && self.eat(",")?
-                && self.text() != "]"
-            {
+            let kind = self.subscript(depth)?.apply(base);
+            base = self.add_expr(start, kind)?;
+        }
+        Ok(base)
+    }
+
+    pub(super) fn subscript(&mut self, depth: usize) -> Parsed<Subscript> {
+        let open = self.bump()?;
+        let selection = self.selection(depth)?;
+        let kind =
+            if !matches!(selection, Selection::Set(_)) && self.eat(",")? && self.text() != "]" {
                 let mut selections = Vec::new();
                 self.push(&mut selections, selection)?;
                 loop {
@@ -352,14 +375,12 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                Expr::MultiIndex { base, selections }
+                Subscript::Multi(selections)
             } else {
-                Expr::Index { base, selection }
+                Subscript::One(selection)
             };
-            self.close(open, "]")?;
-            base = self.add_expr(start, kind)?;
-        }
-        Ok(base)
+        self.close(open, "]")?;
+        Ok(kind)
     }
 
     pub(super) fn selection(&mut self, depth: usize) -> Parsed<Selection> {

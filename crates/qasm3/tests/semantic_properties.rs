@@ -590,7 +590,7 @@ fn deterministic_token_soup_and_mutation_never_panic_and_cover_input() {
         let len = (rng.next() as usize % 36) + 1;
         let mut src = String::new();
         for _ in 0..len {
-            src.push_str(rng.pick(&atoms));
+            src.push_str(rng.pick::<&str>(&atoms));
             if !rng.next().is_multiple_of(3) {
                 src.push(' ');
             }

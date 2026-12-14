@@ -47,8 +47,13 @@ impl Ty {
         let numeric = self.numeric() && rhs.numeric();
         let wide_eq = matches!(
             (self, rhs),
-            (Self::Bits(ClassicalType::BitReg(_)), Self::UInt)
-                | (Self::UInt, Self::Bits(ClassicalType::BitReg(_)))
+            (
+                Self::Bits(ClassicalType::Bit | ClassicalType::BitReg(_)),
+                Self::UInt
+            ) | (
+                Self::UInt,
+                Self::Bits(ClassicalType::Bit | ClassicalType::BitReg(_))
+            )
         );
         match op {
             Eq | Ne if self == rhs || numeric || wide_eq => Some(Self::Bool),

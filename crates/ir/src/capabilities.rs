@@ -116,7 +116,7 @@ fn is_register_test(p: &IrProgram, condition: ExprId) -> bool {
         return false;
     };
     matches!((&p.exprs[lhs.index()], &p.exprs[rhs.index()]),
-        (ExprNode::Var(var, _), ExprNode::UnsignedInt(..)) if matches!(p.vars[var.index()].ty, ClassicalType::BitReg(_)))
+        (ExprNode::Var(var, _), ExprNode::UnsignedInt(..)) if matches!(p.vars[var.index()].ty, ClassicalType::Bit | ClassicalType::BitReg(_)))
 }
 
 #[derive(Default)]

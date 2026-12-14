@@ -533,6 +533,15 @@ impl Checker<'_> {
             self.error(span, "array initializer length mismatch");
             return;
         }
+        let mut shape = Shape {
+            rank: dims.len(),
+            dims: [0; 7],
+        };
+        shape.dims[..dims.len()].copy_from_slice(dims);
+        self.record_type(
+            id,
+            ExpressionType::Classical(Value::Array { element, shape }),
+        );
         let target = element.runtime();
         for &item_id in items {
             if self.halted {
@@ -615,9 +624,8 @@ impl Checker<'_> {
                 return;
             }
             self.mark_side_effect();
-            if let Some(v) = self.view(target, false) {
-                self.measure(source, &v, rhs_node.span);
-            }
+            self.measure_to_target(source, target, rhs_node.span);
+            self.record_measurement(value, source);
             return;
         }
         if matches!(

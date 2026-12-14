@@ -1,4 +1,4 @@
-use super::expr::{precedence, scalar};
+use super::expr::{Subscript, precedence, scalar};
 use super::*;
 
 fn assignment(text: &str) -> bool {
@@ -518,36 +518,40 @@ impl Parser<'_> {
                 || precedence(self.text()).is_some()
                 || self.text() == ";"
             {
-                let base = self.add_expr(start, Expr::Ident(name.text.clone()))?;
-                let target = self.indices(start, base, depth)?;
-                if assignment(self.text()) {
-                    let op = self.text().to_owned();
-                    self.bump()?;
-                    let value = self.rhs(depth)?;
-                    return Ok(Stmt::Assign { target, op, value });
-                }
-                if self.text() == "~=" {
-                    self.report(
-                        "Q3P008",
-                        self.span(),
-                        "expected supported assignment operator",
-                        None,
-                    );
-                    return Err(());
-                }
-                if precedence(self.text()).is_some() || self.text() == ";" {
-                    let expr = self.pratt_tail(start, target, depth, 1)?;
-                    return Ok(Stmt::Expr(expr));
-                }
-                if let Expr::Index {
-                    base: idx_base,
-                    selection: Selection::Single(dur),
-                } = self.output.program.exprs[target.0].kind
-                    && idx_base == base
-                    && self.text() != "("
+                let name_tokens = start..self.end;
+                let first = (self.text() == "[")
+                    .then(|| self.subscript(depth))
+                    .transpose()?;
+                // g[t] q is a timed call. Delay creating either index node until
+                // we know the name is used as an expression.
+                if let Some(Subscript::One(Selection::Single(dur))) = &first
+                    && !matches!(self.text(), "[" | "(" | "~=" | ";")
+                    && !assignment(self.text())
+                    && precedence(self.text()).is_none()
                 {
-                    duration = Some(dur);
+                    duration = Some(*dur);
                 } else {
+                    let base = self.push_expr(Node {
+                        span: name.span,
+                        tokens: name_tokens,
+                        kind: Expr::Ident(name.text),
+                    })?;
+                    let target = if let Some(first) = first {
+                        let index = self.add_expr(start, first.apply(base))?;
+                        self.indices(start, index, depth)?
+                    } else {
+                        base
+                    };
+                    if assignment(self.text()) {
+                        let op = self.text().to_owned();
+                        self.bump()?;
+                        let value = self.rhs(depth)?;
+                        return Ok(Stmt::Assign { target, op, value });
+                    }
+                    if precedence(self.text()).is_some() || self.text() == ";" {
+                        let expr = self.pratt_tail(start, target, depth, 1)?;
+                        return Ok(Stmt::Expr(expr));
+                    }
                     self.report(
                         "Q3P008",
                         self.span(),

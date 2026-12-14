@@ -117,7 +117,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -898,6 +898,14 @@ mod tests {
         );
         assert_eq!(
             detect_source_language("\u{feff}// comment\n/* block */ OPENQASM 3;\n"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("// cr-only comment\rOPENQASM 3.0;\rqubit q;\r"),
+            ResolvedLanguage::Qasm3
+        );
+        assert_eq!(
+            detect_source_language("// crlf comment\r\nOPENQASM 3.1;\r\nqubit q;\r\n"),
             ResolvedLanguage::Qasm3
         );
         assert_eq!(

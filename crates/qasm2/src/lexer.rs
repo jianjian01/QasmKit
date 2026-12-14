@@ -36,19 +36,32 @@ pub(crate) fn lex_with_limit(
     options: &ParseOptions,
     limit: usize,
 ) -> LexOutput {
+    scan(source_id, source, options, limit).0
+}
+
+/// The second result is the remaining lexical budget, or None on a fatal scan error.
+pub(crate) fn scan(
+    source_id: SourceId,
+    source: &str,
+    options: &ParseOptions,
+    limit: usize,
+) -> (LexOutput, Option<usize>) {
     if !source_len_fits(source.len()) {
         let span = Span::new(source_id, 0, 0);
-        return LexOutput {
-            tokens: vec![Token {
-                kind: TokenKind::Eof,
-                span,
-            }],
-            comments: Vec::new(),
-            diagnostics: (limit > 0)
-                .then(|| too_large(source.len(), span))
-                .into_iter()
-                .collect(),
-        };
+        return (
+            LexOutput {
+                tokens: vec![Token {
+                    kind: TokenKind::Eof,
+                    span,
+                }],
+                comments: Vec::new(),
+                diagnostics: (limit > 0)
+                    .then(|| too_large(source.len(), span))
+                    .into_iter()
+                    .collect(),
+            },
+            None,
+        );
     }
     Lexer {
         src: source,
@@ -102,11 +115,33 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn run(mut self) -> LexOutput {
+    fn run(mut self) -> (LexOutput, Option<usize>) {
+        let mut remaining = self.options.max_tokens;
         while let Some(&b) = self.bytes.get(self.pos) {
             let start = self.pos;
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+                continue;
+            }
+            if remaining == 0 {
+                let span = self.span(start, start);
+                return (
+                    LexOutput {
+                        tokens: vec![Token {
+                            kind: TokenKind::Eof,
+                            span,
+                        }],
+                        comments: Vec::new(),
+                        diagnostics: (self.diagnostics.limit > 0)
+                            .then(|| error(diag::Q2L010, "token budget exceeded", span))
+                            .into_iter()
+                            .collect(),
+                    },
+                    None,
+                );
+            }
+            remaining -= 1;
             match b {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
                 b'/' => match self.peek_at(1) {
                     Some(b'/') => self.line_comment(),
                     Some(b'*') => self.block_comment(),
@@ -149,11 +184,14 @@ impl Lexer<'_> {
             kind: TokenKind::Eof,
             span: end,
         });
-        LexOutput {
-            tokens: self.tokens,
-            comments: self.comments,
-            diagnostics: self.diagnostics.entries,
-        }
+        (
+            LexOutput {
+                tokens: self.tokens,
+                comments: self.comments,
+                diagnostics: self.diagnostics.entries,
+            },
+            Some(remaining),
+        )
     }
 
     fn peek_at(&self, offset: usize) -> Option<u8> {

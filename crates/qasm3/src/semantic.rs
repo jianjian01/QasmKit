@@ -130,6 +130,20 @@ pub enum RuntimeCheckKind {
     /// Stretch or `durationof` expressions require backend timing/schedule solving.
     TimingSchedule,
 }
+/// Static meaning of an expression at one expansion occurrence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExpressionType {
+    /// Classical type and shape, without a compile-time payload.
+    Classical(Value),
+    /// Quantum operand, including dynamic selections.
+    Quantum {
+        /// Number of qubits.
+        width: usize,
+        /// Distinguishes a scalar from a one-element register.
+        scalar: bool,
+    },
+}
+
 /// Partial tables useful to tooling even on invalid input.
 #[derive(Debug, Default)]
 pub struct ResolvedProgram {
@@ -143,6 +157,8 @@ pub struct ResolvedProgram {
     pub globals: Vec<SymbolId>,
     views: HashMap<(usize, ExprId), View>,
     values: HashMap<(usize, ExprId), Value>,
+    // Expressions checked outside eval must not enter its constant-folding cache.
+    contextual_types: HashMap<(usize, ExprId), ExpressionType>,
     wide_bitstrings: HashMap<(usize, ExprId), UnsignedInt>,
     /// Definitions in registration order.
     pub symbols: Vec<Symbol>,
@@ -167,6 +183,19 @@ pub struct ResolvedProgram {
     /// True if any timing type, literal, `delay`, `box`, or `durationof` was used.
     pub timing_used: bool,
 }
+impl ResolvedProgram {
+    /// Look up a file-local expression in a particular include occurrence.
+    /// Returns None for unknown IDs and expressions without a resolved type,
+    /// including those skipped during error recovery or budget exhaustion.
+    pub fn expression_type(&self, instance: usize, id: ExprId) -> Option<ExpressionType> {
+        let key = (instance, id);
+        self.values
+            .get(&key)
+            .map(|value| ExpressionType::Classical(value.runtime_only()))
+            .or_else(|| self.contextual_types.get(&key).copied())
+    }
+}
+
 /// A successful, immutable snapshot. This verifies language rules only,
 /// without asserting that an execution backend can implement the program.
 #[derive(Debug)]
@@ -545,6 +574,14 @@ impl Checker<'_> {
             }
         }
         value
+    }
+    fn record_type(&mut self, id: ExprId, ty: ExpressionType) {
+        let r = self.resolved.contextual_types.try_reserve(1);
+        if self.allocate(self.program.exprs[id.0].span, r) {
+            self.resolved
+                .contextual_types
+                .insert((self.instance, id), ty);
+        }
     }
     fn cache_view(&mut self, id: ExprId, view: View) {
         let r = self.resolved.views.try_reserve(1);

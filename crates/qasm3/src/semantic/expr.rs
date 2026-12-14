@@ -12,7 +12,7 @@ use math::{builtin, complex, complex_binary};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
     /// Unsized unsigned integer.
-    UInt(Option<i128>),
+    UInt(Option<u128>),
     /// IEEE binary32 value.
     Float32(Option<f32>),
     /// Angle in radians, reduced modulo one turn.
@@ -80,7 +80,17 @@ impl Value {
     // Apply only after width-sensitive operations have been handled.
     pub(super) fn promoted(self) -> Self {
         match self {
-            Self::SizedInt { value, .. } | Self::UInt(value) => Self::Int(value),
+            Self::SizedInt {
+                unsigned: true,
+                value,
+                ..
+            } => match value {
+                Some(v) if v < 0 => Self::UInt(Some(v as u128)),
+                _ => Self::Int(value),
+            },
+            Self::SizedInt { value, .. } => Self::Int(value),
+            Self::UInt(Some(u)) if u <= i128::MAX as u128 => Self::Int(Some(u as i128)),
+            Self::UInt(u) => Self::UInt(u),
             Self::Float32(value) => Self::Real(value.map(f64::from)),
             _ => self,
         }
@@ -119,9 +129,43 @@ fn integer(text: &str) -> Evaluated {
         [b'0', b'x' | b'X', ..] => (&text[2..], 16),
         _ => (text, 10),
     };
-    i128::from_str_radix(digits, radix)
-        .map(|n| Value::Int(Some(n)))
-        .map_err(|_| "integer literal exceeds supported precision")
+    if let Ok(n) = i128::from_str_radix(digits, radix) {
+        Ok(Value::Int(Some(n)))
+    } else if let Ok(u) = u128::from_str_radix(digits, radix) {
+        Ok(Value::UInt(Some(u)))
+    } else {
+        Err("integer literal exceeds supported precision")
+    }
+}
+
+fn uint_binary(op: &str, left: Option<u128>, right: Option<u128>) -> Evaluated {
+    match (op, right) {
+        ("/" | "%", Some(0)) => return Err("division by zero"),
+        ("<<" | ">>", Some(n)) if n >= 128 => return Err("invalid shift count"),
+        ("**", Some(n)) if u32::try_from(n).is_err() => return Err("unsupported integer exponent"),
+        ("+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>", _) => {}
+        _ => return Err("unsupported integer operation"),
+    }
+    let (Some(a), Some(b)) = (left, right) else {
+        return Ok(Value::UInt(None));
+    };
+    let result = match op {
+        "+" => a.checked_add(b),
+        "-" => a.checked_sub(b),
+        "*" => a.checked_mul(b),
+        "/" => a.checked_div(b),
+        "%" => a.checked_rem(b),
+        "**" => a.checked_pow(b as u32),
+        "&" => Some(a & b),
+        "|" => Some(a | b),
+        "^" => Some(a ^ b),
+        "<<" => a.checked_shl(b as u32).filter(|x| x >> b == a),
+        ">>" => a.checked_shr(b as u32),
+        _ => None,
+    };
+    result
+        .map(|x| Value::UInt(Some(x)))
+        .ok_or("integer overflow")
 }
 
 fn finite(number: f64) -> Evaluated {
@@ -386,7 +430,7 @@ pub(super) fn binary(op: &str, left: Value, right: Value) -> Evaluated {
         return from_pattern(target, bits);
     }
     if let Some((width, unsigned)) = common_sized_int(left, right) {
-        let (Int(a), Int(b)) = (left.promoted(), right.promoted()) else {
+        let (SizedInt { value: a, .. }, SizedInt { value: b, .. }) = (left, right) else {
             return Err("incompatible operands for binary operator");
         };
         return sized_int_binary(op, width, unsigned, a, b, comparison);
@@ -395,12 +439,62 @@ pub(super) fn binary(op: &str, left: Value, right: Value) -> Evaluated {
     match (left, right) {
         (Error, _) | (_, Error) => Ok(Error),
         (Int(a), Int(b)) if comparison => Ok(compare(op, a, b)),
-        (Int(_), Int(_)) if matches!(op, "<<" | ">>" | "&" | "^" | "|") => {
+        (UInt(a), UInt(b)) if comparison => Ok(compare_u128_val(op, a, b)),
+        (UInt(a), Int(b)) if comparison => Ok(Bool(a.zip(b).map(|(x, y)| {
+            let ord = if y < 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                x.cmp(&(y as u128))
+            };
+            match op {
+                "==" => ord.is_eq(),
+                "!=" => ord.is_ne(),
+                "<" => ord.is_lt(),
+                "<=" => ord.is_le(),
+                ">" => ord.is_gt(),
+                _ => ord.is_ge(),
+            }
+        }))),
+        (Int(a), UInt(b)) if comparison => Ok(Bool(a.zip(b).map(|(x, y)| {
+            let ord = if x < 0 {
+                std::cmp::Ordering::Less
+            } else {
+                (x as u128).cmp(&y)
+            };
+            match op {
+                "==" => ord.is_eq(),
+                "!=" => ord.is_ne(),
+                "<" => ord.is_lt(),
+                "<=" => ord.is_le(),
+                ">" => ord.is_gt(),
+                _ => ord.is_ge(),
+            }
+        }))),
+        (Int(_) | UInt(_), Int(_) | UInt(_)) if matches!(op, "<<" | ">>" | "&" | "^" | "|") => {
             Err("integer bit operations require matching explicit widths")
         }
         (Int(a), Int(b)) => int_binary(op, a, b),
+        (UInt(a), UInt(b)) => uint_binary(op, a, b),
+        (UInt(a), Int(b)) => {
+            let b_u = match b {
+                Some(n) if n >= 0 => Some(n as u128),
+                Some(_) => return Err("integer overflow"),
+                None => None,
+            };
+            uint_binary(op, a, b_u)
+        }
+        (Int(a), UInt(b)) => {
+            let a_u = match a {
+                Some(n) if n >= 0 => Some(n as u128),
+                Some(_) => return Err("integer overflow"),
+                None => None,
+            };
+            uint_binary(op, a_u, b)
+        }
         (Int(a), Real(_)) => binary(op, Real(a.map(|n| n as f64)), right),
         (Real(_), Int(b)) => binary(op, left, Real(b.map(|n| n as f64))),
+        (UInt(a), Real(_)) => binary(op, Real(a.map(|n| n as f64)), right),
+        (Real(_), UInt(b)) => binary(op, left, Real(b.map(|n| n as f64))),
         (Real(a), Real(b)) if comparison => Ok(compare(op, a, b)),
         (Real(a), Real(b)) => real_binary(op, a, b),
         (Bool(a), Bool(b)) if equality => Ok(compare(op, a, b)),
@@ -410,6 +504,23 @@ pub(super) fn binary(op: &str, left: Value, right: Value) -> Evaluated {
         )),
         _ => Err("incompatible operands for binary operator"),
     }
+}
+
+pub(super) fn sized_int_u(width: usize, value: Option<u128>) -> Evaluated {
+    if !(1..=128).contains(&width) {
+        return Err("unsupported integer width");
+    }
+    if let Some(u) = value
+        && width < 128
+        && u >= (1u128 << width)
+    {
+        return Err("integer result outside declared width");
+    }
+    Ok(Value::SizedInt {
+        width,
+        unsigned: true,
+        value: value.map(|u| u as i128),
+    })
 }
 
 pub(super) fn sized_int(width: usize, unsigned: bool, value: Option<i128>) -> Evaluated {
@@ -442,6 +553,18 @@ fn unary(op: &str, value: Value) -> Evaluated {
             .map(|n| Int(Some(n)))
             .ok_or("integer overflow"),
         ("-", Int(None)) => Ok(value),
+        ("-", UInt(Some(u))) => {
+            if u == (1u128 << 127) {
+                Ok(Int(Some(i128::MIN)))
+            } else if let Ok(n) = i128::try_from(u) {
+                n.checked_neg()
+                    .map(|n| Int(Some(n)))
+                    .ok_or("integer overflow")
+            } else {
+                Err("integer overflow")
+            }
+        }
+        ("-", UInt(None)) => Ok(Int(None)),
         ("-", Angle { width, value }) => angle(width, value.map(|x| -x)),
         ("-", Complex { width, value }) => complex(width, value.map(|(x, y)| (-x, -y))),
         ("-", Float32(n)) => Ok(Float32(n.map(|x| -x))),
@@ -456,15 +579,12 @@ fn unary(op: &str, value: Value) -> Evaluated {
                 value,
             },
         ) => {
-            if unsigned && width == 128 {
-                return Err("uint[128] complement exceeds supported precision");
-            }
-            let mask = if unsigned {
-                (u128::MAX >> (128 - width)) as i128
+            if unsigned {
+                let m = mask(width);
+                sized_int_u(width, value.map(|x| !(x as u128) & m))
             } else {
-                -1
-            };
-            sized_int(width, unsigned, value.map(|x| !x & mask))
+                sized_int(width, false, value.map(|x| !x))
+            }
         }
         (
             "-",

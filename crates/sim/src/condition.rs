@@ -45,7 +45,10 @@ impl Condition {
         else {
             return Err(unsupported());
         };
-        if !matches!(ir.vars()[var.index()].ty, ClassicalType::BitReg(_)) {
+        if !matches!(
+            ir.vars()[var.index()].ty,
+            ClassicalType::Bit | ClassicalType::BitReg(_)
+        ) {
             return Err(unsupported());
         }
         let reg = &layout[var.index()];

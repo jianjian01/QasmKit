@@ -41,11 +41,26 @@ impl<'a> Lower<'a> {
         }
         self.formal_params = formal_params;
         self.formal_qubits = formal_qubits;
+        let had_helper_u = self.helpers.u.is_some();
+        let expr_mark = self.ir.exprs.len();
         let mut ops = Vec::new();
         let res = self.lower_gate_body(body, &mut ops);
         self.formal_params.clear();
         self.formal_qubits.clear();
         res?;
+        if params.len() == 3 && qubits.len() == 1 && self.is_canonical_ir_u_wrapper(&ops) {
+            if !had_helper_u
+                && let Some(hid) = self.helpers.u
+                && hid.index() + 1 == self.ir.gates.len()
+            {
+                self.ir.gates.pop();
+                self.helpers.u = None;
+            }
+            self.ir.exprs.truncate(expr_mark);
+            self.standard_aliases.try_reserve(1).map_err(|_| limit(s))?;
+            self.standard_aliases.insert(sym, StandardGate::U);
+            return Ok(());
+        }
         let unique = self.unique_gate_name(&name.text, s)?;
         let def = ir::GateDef::composite(unique, param_names, qubit_names, ops, s);
         let id = ir::GateId::new(push(&mut self.ir.gates, def, s)?);
@@ -61,7 +76,15 @@ impl<'a> Lower<'a> {
             self.spend(1, s)?;
             match &node.kind {
                 Stmt::Alias { .. } => {}
-                Stmt::Call { args, .. } => self.call(stmt_id, args, s, self.ir.entry, Some(ops))?,
+                Stmt::Call { duration, args, .. } => {
+                    if duration.is_some() {
+                        return Err(unsupported(
+                            s,
+                            "gate duration designators are not supported in IR",
+                        ));
+                    }
+                    self.call(stmt_id, args, s, self.ir.entry, Some(ops))?
+                }
                 Stmt::Barrier(args) => {
                     self.instructions(1, s)?;
                     let targets = if args.is_empty() {
@@ -114,6 +137,7 @@ impl<'a> Lower<'a> {
         if let Some(id) = self.helpers.u {
             return Ok(id);
         }
+        self.instructions(2, s)?;
         let t = ir::GateParamId::new(0);
         let p = ir::GateParamId::new(1);
         let l = ir::GateParamId::new(2);
@@ -162,6 +186,7 @@ impl<'a> Lower<'a> {
         if let Some(id) = self.helpers.u2 {
             return Ok(id);
         }
+        self.instructions(2, s)?;
         let p = ir::GateParamId::new(0);
         let l = ir::GateParamId::new(1);
         let q = ir::GateQubitId::new(0);
@@ -219,6 +244,7 @@ impl<'a> Lower<'a> {
         if let Some(id) = self.helpers.u3 {
             return Ok(id);
         }
+        self.instructions(2, s)?;
         let t = ir::GateParamId::new(0);
         let p = ir::GateParamId::new(1);
         let l = ir::GateParamId::new(2);
@@ -279,6 +305,7 @@ impl<'a> Lower<'a> {
         if let Some(id) = self.helpers.cu31 {
             return Ok(id);
         }
+        self.instructions(1, s)?;
         let t = ir::GateParamId::new(0);
         let p = ir::GateParamId::new(1);
         let l = ir::GateParamId::new(2);
@@ -328,7 +355,99 @@ impl<'a> Lower<'a> {
         Ok(id)
     }
 
+    fn is_neg_half_param0(&self, param: Param) -> bool {
+        let Param::Expr(id) = param else {
+            return false;
+        };
+        let is_param0 = |eid: ir::ExprId| {
+            matches!(
+                self.ir.exprs[eid.index()],
+                ExprNode::GateParam(p, _) if p.index() == 0
+            )
+        };
+        let is_const_f64 = |eid: ir::ExprId, target: f64| match self.ir.exprs[eid.index()] {
+            ExprNode::Float(x, _) => (x - target).abs() == 0.0,
+            ExprNode::Int(n, _) => (n as f64 - target).abs() == 0.0,
+            _ => false,
+        };
+        match self.ir.exprs[id.index()] {
+            // (-a0) / 2.0
+            ExprNode::Binary {
+                op: ir::BinaryOp::Div,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let neg_p0 = matches!(
+                    self.ir.exprs[lhs.index()],
+                    ExprNode::Unary { op: ir::UnaryOp::Neg, operand, .. } if is_param0(operand)
+                );
+                (neg_p0 && is_const_f64(rhs, 2.0)) || (is_param0(lhs) && is_const_f64(rhs, -2.0))
+            }
+            // -(a0 / 2.0)
+            ExprNode::Unary {
+                op: ir::UnaryOp::Neg,
+                operand,
+                ..
+            } => matches!(
+                self.ir.exprs[operand.index()],
+                ExprNode::Binary { op: ir::BinaryOp::Div, lhs, rhs, .. }
+                    if is_param0(lhs) && is_const_f64(rhs, 2.0)
+            ),
+            _ => false,
+        }
+    }
+
+    fn is_canonical_ir_u_wrapper(&self, ops: &[GateBodyOp]) -> bool {
+        let Some(helper_u) = self.helpers.u else {
+            return false;
+        };
+        let [
+            GateBodyOp::GateCall {
+                target: GateTarget::Standard(StandardGate::GPhase),
+                modifiers: m0,
+                params: p0,
+                targets: t0,
+                ..
+            },
+            GateBodyOp::GateCall {
+                target: GateTarget::User(u_id),
+                modifiers: m1,
+                params: p1,
+                targets: t1,
+                ..
+            },
+        ] = ops
+        else {
+            return false;
+        };
+        if !m0.is_empty()
+            || !t0.is_empty()
+            || p0.len() != 1
+            || !m1.is_empty()
+            || *u_id != helper_u
+            || t1.len() != 1
+            || t1[0].index() != 0
+            || p1.len() != 3
+        {
+            return false;
+        }
+        if !self.is_neg_half_param0(p0[0]) {
+            return false;
+        }
+        p1.iter().enumerate().all(|(idx, param)| match param {
+            Param::Expr(eid) => matches!(
+                self.ir.exprs[eid.index()],
+                ExprNode::GateParam(p, _) if p.index() == idx
+            ),
+            _ => false,
+        })
+    }
+
     fn resolve_target(&mut self, gate: SymbolId, s: Span) -> Result<GateTarget> {
+        if let Some(&std_gate) = self.standard_aliases.get(&gate) {
+            return Ok(GateTarget::Standard(std_gate));
+        }
         let sym = &self.source.resolved().symbols[gate.0];
         match &sym.kind {
             Binding::Gate { .. } if sym.span.is_dummy() => match sym.name.as_str() {
@@ -452,7 +571,7 @@ impl<'a> Lower<'a> {
                         }
                         BoundModifier::Inverse => ir::Modifier::Inv,
                         BoundModifier::Power(exp_id) => {
-                            ir::Modifier::Pow(self.lower_param(exp_id, true)?)
+                            ir::Modifier::Pow(self.lower_pow_exponent(exp_id, true)?)
                         }
                     });
                 }
@@ -488,7 +607,7 @@ impl<'a> Lower<'a> {
                         }
                         BoundModifier::Inverse => ir::Modifier::Inv,
                         BoundModifier::Power(exp_id) => {
-                            ir::Modifier::Pow(self.lower_param(exp_id, false)?)
+                            ir::Modifier::Pow(self.lower_pow_exponent(exp_id, false)?)
                         }
                     });
                 }
@@ -509,6 +628,68 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    fn lower_pow_exponent(&mut self, id: ExprId, in_gate: bool) -> Result<Param> {
+        const MAX_EXACT_F64_INT: u128 = 1u128 << 53;
+        let s = self.program().exprs[id.0].span;
+        if let Some(val) = self.value(id) {
+            match val {
+                Value::Int(Some(n))
+                | Value::SizedInt {
+                    unsigned: false,
+                    value: Some(n),
+                    ..
+                } => {
+                    if n.unsigned_abs() > MAX_EXACT_F64_INT {
+                        return Err(unsupported(
+                            s,
+                            "integer power exponent cannot be represented exactly in IR",
+                        ));
+                    }
+                    return Ok(Param::Float(n as f64));
+                }
+                Value::UInt(Some(u)) => {
+                    if u > MAX_EXACT_F64_INT {
+                        return Err(unsupported(
+                            s,
+                            "integer power exponent cannot be represented exactly in IR",
+                        ));
+                    }
+                    return Ok(Param::Float(u as f64));
+                }
+                Value::SizedInt {
+                    unsigned: true,
+                    value: Some(n),
+                    ..
+                } => {
+                    let u = n as u128;
+                    if u > MAX_EXACT_F64_INT {
+                        return Err(unsupported(
+                            s,
+                            "integer power exponent cannot be represented exactly in IR",
+                        ));
+                    }
+                    return Ok(Param::Float(u as f64));
+                }
+                _ => {
+                    if let Some(x) = const_f64(val) {
+                        return if x.is_finite() {
+                            Ok(Param::Float(x))
+                        } else {
+                            Err(unsupported(s, "non-finite gate parameter"))
+                        };
+                    }
+                }
+            }
+        }
+        if !in_gate {
+            return Err(unsupported(
+                s,
+                "runtime gate parameter or power exponent is not supported in IR",
+            ));
+        }
+        Ok(Param::Expr(self.lower_angle_expr(id, 0)?))
     }
 
     fn lower_param(&mut self, id: ExprId, in_gate: bool) -> Result<Param> {
@@ -622,9 +803,18 @@ fn const_f64(val: Value) -> Option<f64> {
     match val {
         Value::Real(Some(x)) => Some(x),
         Value::Float32(Some(x)) => Some(f64::from(x)),
-        Value::Int(Some(n)) | Value::UInt(Some(n)) | Value::SizedInt { value: Some(n), .. } => {
-            Some(n as f64)
-        }
+        Value::Int(Some(n))
+        | Value::SizedInt {
+            unsigned: false,
+            value: Some(n),
+            ..
+        } => Some(n as f64),
+        Value::UInt(Some(u)) => Some(u as f64),
+        Value::SizedInt {
+            unsigned: true,
+            value: Some(n),
+            ..
+        } => Some((n as u128) as f64),
         Value::Angle { value: Some(x), .. } => Some(x),
         _ => None,
     }

@@ -225,6 +225,17 @@ pub fn lex_with_options(source: &str, options: &ParseOptions) -> LexOutput {
     lex_in_source(SourceId::ROOT, source, options)
 }
 
+/// Lexes `source` as [`SourceId::ROOT`], retaining the first `max_diagnostics`
+/// errors. The diagnostic limit does not stop scanning. Exceeding
+/// [`ParseOptions::max_tokens`] discards the scan and returns only EOF and Q2L010.
+pub fn lex_limited(
+    source: &str,
+    options: &ParseOptions,
+    max_diagnostics: std::num::NonZeroUsize,
+) -> LexOutput {
+    lexer::lex_with_limit(SourceId::ROOT, source, options, max_diagnostics.get())
+}
+
 /// Lexes `source` registered as `source_id`.
 pub fn lex_in_source(source_id: SourceId, source: &str, options: &ParseOptions) -> LexOutput {
     lexer::lex(source_id, source, options)
@@ -253,9 +264,24 @@ pub fn parse_with_options(source: &str, options: &ParseOptions) -> ParseOutput {
     parse_in_source(SourceId::ROOT, source, options)
 }
 
+/// Parses a main program as [`SourceId::ROOT`] and returns the original token
+/// stream, including EOF, from the same scan. Lexical errors precede syntax
+/// errors in the shared `max_diagnostics` budget. Recovery continues after
+/// the diagnostic limit is reached. Exceeding [`ParseOptions::max_tokens`]
+/// instead returns an empty program, EOF and Q2L010.
+pub fn parse_with_tokens_limited(
+    source: &str,
+    options: &ParseOptions,
+    max_diagnostics: std::num::NonZeroUsize,
+) -> (ParseOutput, Vec<Token>) {
+    let (parsed, tokens, _) =
+        parser::parse_program(SourceId::ROOT, source, options, max_diagnostics.get());
+    (parsed, tokens)
+}
+
 /// Parses a main OpenQASM 2 program registered as `source_id`.
 pub fn parse_in_source(source_id: SourceId, source: &str, options: &ParseOptions) -> ParseOutput {
-    parser::parse_program(source_id, source, options)
+    parser::parse_program(source_id, source, options, usize::MAX).0
 }
 
 /// Parses an included OpenQASM 2 file (`statement*`) with default (relaxed) options
@@ -339,6 +365,7 @@ pub fn analyze_program(
         statements,
         options,
         &expand::EmbeddedSources::default(),
+        usize::MAX,
     )
 }
 
@@ -439,6 +466,29 @@ pub fn analyze_with_root_id(
     resolver: &dyn IncludeResolver,
     options: &AnalyzeOptions,
 ) -> FullAnalyzeOutput {
+    analyze_with_root_id_limited(
+        root_id,
+        display_name,
+        source,
+        resolver,
+        options,
+        std::num::NonZeroUsize::MAX,
+    )
+}
+
+/// Like [`analyze_with_root_id`], with independent diagnostic budgets for
+/// root lexing and parsing together, include expansion, and semantic analysis.
+/// Expansion also respects [`ExpandOptions::max_diagnostics`]. Recovery continues
+/// after each budget fills, retaining the first error even after earlier warnings.
+pub fn analyze_with_root_id_limited(
+    root_id: &str,
+    display_name: &str,
+    source: &str,
+    resolver: &dyn IncludeResolver,
+    options: &AnalyzeOptions,
+    max_diagnostics: std::num::NonZeroUsize,
+) -> FullAnalyzeOutput {
+    let limit = max_diagnostics.get();
     let mut sources = SourceMap::new();
     let root = match sources.add_file(display_name, source) {
         Ok(id) => id,
@@ -456,7 +506,7 @@ pub fn analyze_with_root_id(
         }
     };
 
-    let parsed = parse_in_source(root, source, &options.parse);
+    let (parsed, _, remaining) = parser::parse_program(root, source, &options.parse, limit);
     let has_include = parsed
         .program
         .statements
@@ -471,6 +521,7 @@ pub fn analyze_with_root_id(
             &parsed.program.statements,
             &options.semantic,
             &embedded,
+            limit,
         );
         let (program_result, sem_diags) = analyzed.into_parts();
         let (resolved, semantic_complete) = match program_result {
@@ -496,8 +547,10 @@ pub fn analyze_with_root_id(
                 variant: options.qelib1,
                 precedence: options.qelib1_precedence,
             },
-            &options.parse,
-            &options.expand,
+            &options.parse.with_max_tokens(remaining),
+            &options
+                .expand
+                .with_max_diagnostics(options.expand.max_diagnostics.min(limit)),
         );
 
         let analyzed = semantic::analyze_program(
@@ -505,6 +558,7 @@ pub fn analyze_with_root_id(
             &expanded.statements,
             &options.semantic,
             &embedded,
+            limit,
         );
         let (program_result, sem_diags) = analyzed.into_parts();
         let (resolved, semantic_complete) = match program_result {
@@ -610,6 +664,78 @@ mod tests {
     }
 
     #[test]
+    fn token_budget_rejects_before_parsing_and_counts_comments() {
+        let options = ParseOptions::relaxed().with_max_tokens(2);
+        let limit = std::num::NonZeroUsize::MIN;
+        assert_eq!(lex(";//x\n  "), lex_limited(";//x\n  ", &options, limit));
+        for src in [";; ;", "//x\n//y\n;", "/*x*/; λ", "@ ; ;"] {
+            let lexed = lex_limited(src, &options, limit);
+            let (parsed, tokens) = parse_with_tokens_limited(src, &options, limit);
+            assert_eq!(tokens, lexed.tokens);
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].kind, TokenKind::Eof);
+            assert!(lexed.comments.is_empty());
+            assert!(parsed.program.statements.is_empty());
+            assert_eq!(parsed.diagnostics, lexed.diagnostics);
+            assert_eq!(parsed.diagnostics.len(), 1);
+            let d = &parsed.diagnostics[0];
+            assert_eq!(d.code.as_deref(), Some(diagnostic::Q2L010));
+            assert_eq!(
+                d.primary_span().unwrap().start as usize,
+                src.char_indices().next_back().unwrap().0
+            );
+        }
+    }
+
+    #[test]
+    fn analysis_shares_token_budget_across_root_and_includes() {
+        let mut files = qasmkit_common::MemoryIncludeResolver::new();
+        files.insert("a", "//first\n");
+        files.insert("b", "qreg q[1];");
+        let src = r#"include "a"; include "b";"#;
+        let mut options = AnalyzeOptions::default();
+        options.parse.max_tokens = 13;
+        assert!(
+            analyze_with_options("root", src, &files, &options)
+                .verified()
+                .is_some()
+        );
+        options.parse.max_tokens = 12;
+        let out = analyze_with_options("root", src, &files, &options);
+        assert!(out.verified().is_none());
+        assert!(out.partial_program().qregs().is_empty());
+        let d = &out.diagnostics()[0];
+        assert_eq!(d.code.as_deref(), Some(diagnostic::Q2L010));
+        let span = d.primary_span().unwrap();
+        assert_eq!(out.sources().get(span.source).unwrap().name(), "b");
+        assert_eq!(span.start, 9);
+    }
+
+    #[test]
+    fn limited_entries_preserve_tokens_comments_and_recovery() {
+        let options = ParseOptions::strict();
+        let limit = std::num::NonZeroUsize::MIN;
+        for source in [
+            "OPENQASM 2.0; // valid\nqreg q[1];",
+            "OPENQASM 2.0; @ @ // invalid\nqreg q[1];",
+            "OPENQASM 2.0; qreg a[1] qreg b[1] qreg q[1];",
+        ] {
+            let mut lexed = lex_with_options(source, &options);
+            let mut parsed = parse_with_options(source, &options);
+            lexed.diagnostics.truncate(1);
+            parsed.diagnostics.truncate(1);
+            assert_eq!(lex_limited(source, &options, limit), lexed);
+            let (out, tokens) = parse_with_tokens_limited(source, &options, limit);
+            assert_eq!(tokens, lexed.tokens);
+            assert_eq!(out, parsed);
+            assert!(!out.program.statements.is_empty());
+            if let Some(offset) = source.find('@') {
+                assert_eq!(out.diagnostics[0].labels[0].span.start as usize, offset);
+            }
+        }
+    }
+
+    #[test]
     fn parse_entries_agree() {
         let src = "qreg q[1];";
         assert_eq!(
@@ -660,6 +786,55 @@ mod tests {
         assert!(!is_strict_real_literal("1e-5"));
         assert!(!is_valid_real_literal("42"));
         assert!(!is_valid_real_literal("NaN"));
+    }
+
+    #[test]
+    fn limited_analysis_recovers_and_budgets_each_stage() {
+        let source = r#"OPENQASM 2.0; @ @ include "a"; include "b"; reset x; reset y; qreg q[1];"#;
+        let out = analyze_with_root_id_limited(
+            "main",
+            "main",
+            source,
+            &NoopIncludeResolver,
+            &AnalyzeOptions::default(),
+            std::num::NonZeroUsize::MIN,
+        );
+        assert_eq!(out.diagnostics().len(), 3, "{}", out.render_diagnostics());
+        for (diagnostic, prefix) in out.diagnostics().iter().zip(["Q2L", "Q2I", "Q2S"]) {
+            assert!(diagnostic.code.as_deref().unwrap().starts_with(prefix));
+        }
+        assert_eq!(
+            out.diagnostics()[0].labels[0].span.start as usize,
+            source.find('@').unwrap()
+        );
+        assert_eq!(out.partial_program().qregs().len(), 1);
+        assert!(out.verified().is_none());
+    }
+
+    #[test]
+    fn limited_analysis_preserves_errors_after_warnings() {
+        let run = |source: &str| {
+            analyze_with_root_id_limited(
+                "main",
+                "main",
+                source,
+                &NoopIncludeResolver,
+                &AnalyzeOptions::default(),
+                std::num::NonZeroUsize::MIN,
+            )
+        };
+        let warnings = "qreg q[1]; barrier q,q; barrier q,q;";
+        let out = run(warnings);
+        assert_eq!(out.diagnostics().len(), 1);
+        assert!(out.verified().is_some());
+        let out = run(&format!("{warnings} reset x; reset y;"));
+        assert_eq!(out.diagnostics().len(), 1);
+        assert!(out.has_errors());
+        assert!(out.verified().is_none());
+        let out = run("qreg ; qreg ; qreg q[1];");
+        assert_eq!(out.diagnostics().len(), 1);
+        assert!(out.verified().is_none());
+        assert_eq!(out.partial_program().qregs().len(), 1);
     }
 
     #[test]

@@ -109,20 +109,32 @@ pub fn from_ir_with_options(verified: &VerifiedIr, options: &LiftOptions) -> Res
     let mut out = Export {
         ir,
         text: String::new(),
-        bytes: options
-            .max_bytes
-            .min(crate::ParseOptions::default().max_bytes),
+        bytes: options.max_bytes,
         work: options.max_work,
         span: s,
+        used_wires: Vec::new(),
     };
     out.program(options)?;
-    let result = crate::analyze("<ir>", &out.text);
+    let mut recheck = crate::AnalyzeOptions::default();
+    recheck.parse.max_bytes = recheck.parse.max_bytes.max(options.max_bytes);
+    let scaled_tokens = options.max_bytes.saturating_mul(2).min(options.max_work);
+    recheck.parse.max_tokens = recheck.parse.max_tokens.max(scaled_tokens);
+    recheck.parse.max_nodes = recheck.parse.max_nodes.max(scaled_tokens);
+    recheck.parse.max_steps = recheck.parse.max_steps.max(options.max_work);
+    recheck.max_work = recheck.max_work.max(options.max_work);
+    let result = crate::analyze_with_options(
+        "<ir>",
+        &out.text,
+        &qasmkit_common::NoopIncludeResolver,
+        &recheck,
+    );
     if result.verified().is_none() {
         return Err(result
             .diagnostics
             .into_iter()
             .next()
-            .unwrap_or_else(|| unsupported(s, "generated source failed analysis")));
+            .map(|d| d.with_note("occurred during IR export self-check analysis"))
+            .unwrap_or_else(|| unsupported(s, "generated source failed export self-check")));
     }
     Ok(out.text)
 }
@@ -132,6 +144,7 @@ struct Export<'a> {
     bytes: usize,
     work: usize,
     span: Span,
+    used_wires: Vec<bool>,
 }
 impl Write for Export<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -159,6 +172,7 @@ impl Export<'_> {
         let p = self.ir;
         let n = p.num_qubits as usize;
         self.spend(n)?;
+        self.used_wires = filled(n, false, self.span)?;
         let mut ready = filled(n, opt.input != LiftInput::RequireReset, self.span)?;
         let mut logical = n;
         let mut previous = None;
@@ -280,6 +294,16 @@ impl Export<'_> {
         self.block(p.entry, &mut ready)?;
         if let Some(i) = ready.iter().position(|b| !*b) {
             return Err(self.uninitialized(i, Span::DUMMY));
+        }
+        if p.hardware_qubits
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.is_some() && !self.used_wires.get(i).copied().unwrap_or(false))
+        {
+            return Err(unsupported(
+                Span::DUMMY,
+                "unreferenced physical qubit cannot be preserved in OpenQASM 3 output",
+            ));
         }
         Ok(())
     }
@@ -467,13 +491,111 @@ impl Export<'_> {
         }
         Ok(())
     }
+    fn fold_const_expr(&mut self, id: ExprId, depth: usize) -> Result<Option<ExprNode>> {
+        if depth > 40 {
+            return Err(limit(self.ir.exprs[id.index()].span()));
+        }
+        self.spend(1)?;
+        let node = &self.ir.exprs[id.index()];
+        match node {
+            ExprNode::Float(..)
+            | ExprNode::Int(..)
+            | ExprNode::UnsignedInt(..)
+            | ExprNode::Pi(_) => node.fold_numeric(&[]).map_err(|e| e.to_diagnostic()),
+            ExprNode::GateParam(..) => Ok(None),
+            ExprNode::Unary { operand, .. } => {
+                let Some(val) = self.fold_const_expr(*operand, depth + 1)? else {
+                    return Ok(None);
+                };
+                node.fold_numeric(&[Some(&val)])
+                    .map_err(|e| e.to_diagnostic())
+            }
+            ExprNode::Binary { lhs, rhs, .. } => {
+                let left = self.fold_const_expr(*lhs, depth + 1)?;
+                let right = self.fold_const_expr(*rhs, depth + 1)?;
+                match (left, right) {
+                    (Some(l), Some(r)) => node
+                        .fold_numeric(&[Some(&l), Some(&r)])
+                        .map_err(|e| e.to_diagnostic()),
+                    _ => Ok(None),
+                }
+            }
+            ExprNode::MathCall { args, .. } => {
+                let mut folded = Vec::new();
+                folded
+                    .try_reserve_exact(args.len())
+                    .map_err(|_| limit(node.span()))?;
+                let mut all_const = true;
+                for &arg in args {
+                    let v = self.fold_const_expr(arg, depth + 1)?;
+                    if v.is_none() {
+                        all_const = false;
+                    }
+                    folded.push(v);
+                }
+                if !all_const {
+                    return Ok(None);
+                }
+                let refs: Vec<Option<&ExprNode>> = folded.iter().map(|v| v.as_ref()).collect();
+                node.fold_numeric(&refs).map_err(|e| e.to_diagnostic())
+            }
+            _ => Err(unsupported(
+                node.span(),
+                "unsupported gate parameter expression",
+            )),
+        }
+    }
+    fn emit_literal(&mut self, node: &ExprNode) -> Result<()> {
+        match node {
+            ExprNode::Float(x, _) => {
+                if !x.is_finite() {
+                    return Err(unsupported(node.span(), "non-finite gate parameter"));
+                }
+                if x.is_sign_negative() {
+                    emit!(self, "({x:?})")
+                } else {
+                    emit!(self, "{x:?}")
+                }
+            }
+            ExprNode::Int(x, _) => {
+                if x.unsigned_abs() > (1u64 << 53) {
+                    return Err(unsupported(
+                        node.span(),
+                        "integer gate parameter cannot be represented exactly as float",
+                    ));
+                }
+                let f = *x as f64;
+                if f.is_sign_negative() {
+                    emit!(self, "({f:?})")
+                } else {
+                    emit!(self, "{f:?}")
+                }
+            }
+            ExprNode::UnsignedInt(x, _) => emit!(self, "{x}"),
+            ExprNode::Pi(_) => emit!(self, "pi"),
+            _ => {
+                return Err(unsupported(
+                    node.span(),
+                    "unsupported gate parameter expression",
+                ));
+            }
+        }
+        Ok(())
+    }
     fn expr(&mut self, id: ExprId) -> Result<()> {
+        self.expr_inner(id, 0)
+    }
+    fn expr_inner(&mut self, id: ExprId, depth: usize) -> Result<()> {
+        if depth > 40 {
+            return Err(limit(self.ir.exprs[id.index()].span()));
+        }
+        if let Some(folded) = self.fold_const_expr(id, depth)? {
+            return self.emit_literal(&folded);
+        }
         use ExprNode::*;
         let node = &self.ir.exprs[id.index()];
         match node {
-            Float(x, _) => emit!(self, "{x:?}"),
-            Int(x, _) => emit!(self, "{x}.0"),
-            Pi(_) => emit!(self, "pi"),
+            Float(..) | Int(..) | UnsignedInt(..) | Pi(_) => self.emit_literal(node)?,
             GateParam(id, _) => emit!(self, "a{}", id.index()),
             Unary {
                 op: UnaryOp::Neg,
@@ -481,7 +603,7 @@ impl Export<'_> {
                 ..
             } => {
                 emit!(self, "(-");
-                self.expr(*operand)?;
+                self.expr_inner(*operand, depth + 1)?;
                 emit!(self, ")")
             }
             Binary { op, lhs, rhs, .. } => {
@@ -494,9 +616,9 @@ impl Export<'_> {
                     _ => return Err(unsupported(node.span(), "unsupported angle operator")),
                 };
                 emit!(self, "(");
-                self.expr(*lhs)?;
+                self.expr_inner(*lhs, depth + 1)?;
                 emit!(self, " {op} ");
-                self.expr(*rhs)?;
+                self.expr_inner(*rhs, depth + 1)?;
                 emit!(self, ")");
             }
             MathCall { func, args, .. } => {
@@ -520,7 +642,7 @@ impl Export<'_> {
                     if j > 0 {
                         emit!(self, ", ");
                     }
-                    self.expr(*arg)?;
+                    self.expr_inner(*arg, depth + 1)?;
                 }
                 emit!(self, ")");
             }
@@ -546,15 +668,38 @@ impl Export<'_> {
             for (var, val) in [(lhs, rhs), (rhs, lhs)] {
                 if let (ExprNode::Var(v, _), ExprNode::UnsignedInt(value, _)) =
                     (&p.exprs[var.index()], &p.exprs[val.index()])
-                    && let ClassicalType::BitReg(width) = p.vars[v.index()].ty
                 {
-                    emit!(
-                        self,
-                        "v{} {} ",
-                        v.index(),
-                        if *op == BinaryOp::Eq { "==" } else { "!=" }
-                    );
-                    return self.bits(width, Some(value.as_str()));
+                    match p.vars[v.index()].ty {
+                        ClassicalType::BitReg(width) => {
+                            emit!(
+                                self,
+                                "v{} {} ",
+                                v.index(),
+                                if *op == BinaryOp::Eq { "==" } else { "!=" }
+                            );
+                            return self.bits(width, Some(value.as_str()));
+                        }
+                        ClassicalType::Bit => {
+                            let bit = match value.as_str() {
+                                "0" => "0",
+                                "1" => "1",
+                                _ => {
+                                    return Err(unsupported(
+                                        node.span(),
+                                        "integer exceeds scalar bit width",
+                                    ));
+                                }
+                            };
+                            emit!(
+                                self,
+                                "v{} {} {bit}",
+                                v.index(),
+                                if *op == BinaryOp::Eq { "==" } else { "!=" }
+                            );
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -564,6 +709,9 @@ impl Export<'_> {
         ))
     }
     fn wire(&mut self, i: usize) -> Result<()> {
+        if let Some(slot) = self.used_wires.get_mut(i) {
+            *slot = true;
+        }
         if let Some(Some(id)) = self.ir.hardware_qubits.get(i) {
             emit!(self, "${id}")
         } else {

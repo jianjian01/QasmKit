@@ -154,7 +154,9 @@ pub fn to_ir_with_options(
         layout: HashMap::new(),
         physical: HashMap::new(),
         facts: Vec::new(),
+        unready: 0,
         gates: HashMap::new(),
+        standard_aliases: HashMap::new(),
         gate_names: HashSet::new(),
         helpers: Helpers::default(),
         visible: 0,
@@ -242,7 +244,9 @@ struct Lower<'a> {
     layout: HashMap<SymbolId, Layout>,
     physical: HashMap<u64, Layout>,
     facts: Vec<Fact>,
+    unready: usize,
     gates: HashMap<SymbolId, ir::GateId>,
+    standard_aliases: HashMap<SymbolId, StandardGate>,
     gate_names: HashSet<String>,
     helpers: Helpers,
     visible: u32,
@@ -320,13 +324,11 @@ impl<'a> Lower<'a> {
         self.layout.try_reserve(1).map_err(|_| limit(s))?;
         self.layout.insert(id, Layout { base, index });
         self.facts.try_reserve(v.len()).map_err(|_| limit(s))?;
-        self.facts.resize(
-            base + v.len(),
-            Fact {
-                ready: q && zeroed,
-                span: s,
-            },
-        );
+        let ready = q && zeroed;
+        if !ready {
+            self.unready += v.len();
+        }
+        self.facts.resize(base + v.len(), Fact { ready, span: s });
         Ok(())
     }
     fn hardware(&mut self, zeroed: bool, s: Span) -> Result<()> {
@@ -346,6 +348,9 @@ impl<'a> Lower<'a> {
         for &address in labels {
             let index = self.ir.hardware_qubits.len() as u32;
             let base = self.facts.len();
+            if !zeroed {
+                self.unready += 1;
+            }
             push(
                 &mut self.facts,
                 Fact {
@@ -386,13 +391,18 @@ impl<'a> Lower<'a> {
         }
         .ok_or_else(|| unsupported(s, "unsupported storage scope"))
     }
+    fn mark_ready(&mut self, idx: usize) {
+        if !self.facts[idx].ready {
+            self.facts[idx].ready = true;
+            self.unready = self.unready.saturating_sub(1);
+        }
+    }
     fn qubit(&mut self, p: Place, s: Span, reset: bool) -> Result<ir::QubitOperand> {
         let (l, i) = self.location(p, s)?;
-        let f = &mut self.facts[l.base + i];
         if reset {
-            f.ready = true
-        } else if !f.ready {
-            return Err(uninit(s, f.span));
+            self.mark_ready(l.base + i);
+        } else if !self.facts[l.base + i].ready {
+            return Err(uninit(s, self.facts[l.base + i].span));
         }
         Ok(ir::QubitOperand::Static(ir::QubitId::new(
             l.index + i as u32,
@@ -421,7 +431,7 @@ impl<'a> Lower<'a> {
             let qubit = self.qubit(place(v, i, s)?, s, false)?;
             let target = if let Some(t) = target {
                 let (l, j) = self.location(place(t, i, s)?, s)?;
-                self.facts[l.base + j].ready = true;
+                self.mark_ready(l.base + j);
                 let var = ir::VarId::new(l.index);
                 Some(if self.ir.vars[var.index()].ty == ir::ClassicalType::Bit {
                     ir::AssignTarget::Var(var)

@@ -279,6 +279,7 @@ impl Checker<'_> {
                             "measurement source and return type must have the same shape",
                         );
                     }
+                    self.record_measurement(id, src);
                 } else {
                     let val = self.eval(id);
                     if let Err(msg) = expr::convert(ret_ty, val, false) {

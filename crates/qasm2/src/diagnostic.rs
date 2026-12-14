@@ -24,6 +24,8 @@ pub const Q2L007: &str = "Q2L007";
 pub const Q2L008: &str = "Q2L008";
 /// Source size exceeds `u32::MAX` bytes.
 pub const Q2L009: &str = "Q2L009";
+/// Lexical item budget exceeded.
+pub const Q2L010: &str = "Q2L010";
 
 /// Missing `OPENQASM 2.0;` version header (`allow_missing_version`).
 pub const Q2P001: &str = "Q2P001";

@@ -274,10 +274,10 @@ fn angle_binary(op: &str, left: Value, right: Value, comparison: bool) -> Evalua
                     let ratio = match (v1, v2) {
                         (Some(a), Some(b)) => {
                             let r = (a / b).trunc();
-                            if !r.is_finite() || r < 0.0 || r >= i128::MAX as f64 {
+                            if !r.is_finite() || r < 0.0 || r >= u128::MAX as f64 {
                                 return Err("angle division overflow");
                             }
-                            Some(r as i128)
+                            Some(r as u128)
                         }
                         _ => None,
                     };
@@ -500,10 +500,10 @@ pub(super) fn builtin(name: &str, a: Value, b: Option<Value>) -> Evaluated {
                 | Value::BitString { .. }
                 | Value::SizedInt { unsigned: true, .. } => {
                     let (_, pat) = bit_pattern(a)?;
-                    Ok(Value::UInt(pat.map(|n| i128::from(n.count_ones()))))
+                    Ok(Value::UInt(pat.map(|n| u128::from(n.count_ones()))))
                 }
                 Value::UInt(n) => {
-                    let count = n.map(|v| i128::from((v as u128).count_ones()));
+                    let count = n.map(|v| u128::from(v.count_ones()));
                     Ok(Value::UInt(count))
                 }
                 _ => Err("popcount requires bit register or unsigned integer"),

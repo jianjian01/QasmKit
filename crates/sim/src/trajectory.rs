@@ -402,6 +402,15 @@ mod tests {
         let mut builder = IrBuilder::new();
         let reg = builder.add_qreg("q", 1, Span::DUMMY).unwrap();
         let q = builder.qubit(reg, 0, Span::DUMMY).unwrap();
+        builder
+            .entry()
+            .gate(
+                qasmkit_ir::GateTarget::Standard(qasmkit_ir::StandardGate::X),
+                vec![],
+                &[q],
+                Span::DUMMY,
+            )
+            .unwrap();
         builder.entry().reset(q, Span::DUMMY).unwrap();
         let ir = builder.build_verified(&Default::default()).unwrap();
         let sim = Simulator::default();

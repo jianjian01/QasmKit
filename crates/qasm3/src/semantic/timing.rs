@@ -735,6 +735,13 @@ impl Checker<'_> {
                             self.error(op_span, "duplicate physical qubit in defcal header");
                         }
                         self.resolved.physical_qubits.insert(addr);
+                        self.record_type(
+                            op,
+                            ExpressionType::Quantum {
+                                width: 1,
+                                scalar: true,
+                            },
+                        );
                     } else {
                         self.error(op_span, "invalid physical qubit address");
                     }
@@ -746,7 +753,15 @@ impl Checker<'_> {
                         span: op_span,
                     };
                     let view = View::whole(SymbolId(self.resolved.symbols.len()), 1, true);
-                    self.define(&n, Binding::Quantum(view));
+                    if self.define(&n, Binding::Quantum(view)).is_some() {
+                        self.record_type(
+                            op,
+                            ExpressionType::Quantum {
+                                width: 1,
+                                scalar: true,
+                            },
+                        );
+                    }
                 }
                 _ => {
                     self.error(

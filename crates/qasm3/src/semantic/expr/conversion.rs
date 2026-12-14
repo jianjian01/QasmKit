@@ -143,14 +143,12 @@ pub(super) fn from_pattern(target: Value, n: Option<u128>) -> Evaluated {
         SizedInt {
             width, unsigned, ..
         } if (1..=128).contains(&width) => {
-            let value = match n {
-                Some(n) if unsigned => {
-                    Some(i128::try_from(n).map_err(|_| "integer exceeds supported precision")?)
-                }
-                Some(n) => Some(((n << (128 - width)) as i128) >> (128 - width)),
-                None => None,
-            };
-            sized_int(width, unsigned, value)
+            if unsigned {
+                super::sized_int_u(width, n)
+            } else {
+                let value = n.map(|n| ((n << (128 - width)) as i128) >> (128 - width));
+                sized_int(width, false, value)
+            }
         }
         _ => Err("invalid target bit representation"),
     }
@@ -183,11 +181,56 @@ pub(in super::super) fn convert(target: Value, source: Value, explicit: bool) ->
         }
         (Duration(_), Stretch) => Ok(Duration(None)),
         (Bool(_), Int(n)) if explicit => Ok(Bool(n.map(|n| n != 0))),
+        (Bool(_), UInt(n)) if explicit => Ok(Bool(n.map(|n| n != 0))),
         (Bool(_), Real(n)) if explicit => Ok(Bool(n.map(|n| n != 0.))),
         (Bool(_), Angle { value, .. }) if explicit => Ok(Bool(value.map(|n| n != 0.))),
         (Bool(_), Bits { scalar, .. } | BitString { scalar, .. }) if explicit || scalar => {
             Ok(Bool(bit_pattern(source)?.1.map(|n| n != 0)))
         }
+        (Int(_) | UInt(_) | SizedInt { .. }, UInt(u)) => match target {
+            SizedInt {
+                width,
+                unsigned: true,
+                ..
+            } if explicit => super::sized_int_u(width, u.map(|x| x & mask(width))),
+            SizedInt {
+                width,
+                unsigned: true,
+                ..
+            } => super::sized_int_u(width, u),
+            SizedInt {
+                width,
+                unsigned: false,
+                ..
+            } if explicit => from_pattern(
+                SizedInt {
+                    width,
+                    unsigned: false,
+                    value: None,
+                },
+                u.map(|x| x & mask(width)),
+            ),
+            SizedInt {
+                width,
+                unsigned: false,
+                ..
+            } => {
+                let n = match u {
+                    Some(x) => Some(
+                        i128::try_from(x).map_err(|_| "integer result outside declared width")?,
+                    ),
+                    None => None,
+                };
+                sized_int(width, false, n)
+            }
+            UInt(_) => Ok(UInt(u)),
+            _ => match u {
+                Some(x) => i128::try_from(x)
+                    .map(|n| Int(Some(n)))
+                    .map_err(|_| "integer overflow"),
+                None => Ok(Int(None)),
+            },
+        },
         (Int(_) | UInt(_) | SizedInt { .. }, v) => {
             let n = match v {
                 Int(n) => n,
@@ -230,7 +273,7 @@ pub(in super::super) fn convert(target: Value, source: Value, explicit: bool) ->
                     width, unsigned, ..
                 } => sized_int(width, unsigned, n),
                 UInt(_) if n.is_some_and(|x| x < 0) => Err("negative unsigned value"),
-                UInt(_) => Ok(UInt(n)),
+                UInt(_) => Ok(UInt(n.map(|x| x as u128))),
                 _ => Ok(Int(n)),
             }
         }
@@ -238,6 +281,7 @@ pub(in super::super) fn convert(target: Value, source: Value, explicit: bool) ->
             let n = match v {
                 Bool(n) => n.map(|x| f64::from(u8::from(x))),
                 Int(n) => n.map(|x| x as f64),
+                UInt(n) => n.map(|x| x as f64),
                 Real(n) => n,
                 _ => return Err(incompatible),
             };

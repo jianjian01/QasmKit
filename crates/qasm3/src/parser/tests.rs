@@ -182,3 +182,47 @@ fn missing_arguments_have_valid_empty_ranges() {
     assert_eq!(missing.tokens.start, missing.tokens.end);
     assert!(out.tokens.get(missing.tokens.clone()).is_some());
 }
+
+#[test]
+fn timed_gate_and_indexed_statement_arenas() {
+    let source = "g[2ns] q;";
+    let mut options = ParseOptions {
+        max_nodes: 3,
+        ..ParseOptions::default()
+    };
+    let timed = parse_with_options(source, &options);
+    assert!(!timed.failed, "{:?}", timed.diagnostics);
+    let p = timed.program;
+    assert_eq!(p.exprs.len(), 2);
+    assert!(matches!(&p.exprs[0].kind, Expr::Duration(t) if t == "2ns"));
+    assert!(matches!(&p.exprs[1].kind, Expr::Ident(q) if q == "q"));
+    options.max_nodes = 2;
+    let limited = parse_with_options(source, &options);
+    assert!(limited.failed && limited.truncated);
+    assert_eq!(limited.diagnostics[0].code.as_deref(), Some("Q3R001"));
+
+    let indexed = parse("a /* gap */ [0,1][2] += 3; b[1] + 4;");
+    assert!(!indexed.failed, "{:?}", indexed.diagnostics);
+    let p = &indexed.program;
+    let Stmt::Assign { target, .. } = p.stmts[0].kind else {
+        panic!()
+    };
+    let Expr::Index { base, .. } = p.exprs[target.0].kind else {
+        panic!()
+    };
+    let Expr::MultiIndex { base, .. } = p.exprs[base.0].kind else {
+        panic!()
+    };
+    let ident = &p.exprs[base.0];
+    assert_eq!(ident.tokens, 0..1);
+    assert_eq!(ident.span, indexed.tokens[0].span);
+    assert!(matches!(p.stmts[1].kind, Stmt::Expr(_)));
+
+    let bad = parse("a[0] ~= 1; reset q;");
+    assert_eq!(bad.diagnostics[0].code.as_deref(), Some("Q3P008"));
+    assert_eq!(bad.diagnostics[0].labels[0].span.start, 5);
+    assert!(matches!(
+        bad.program.stmts.last().map(|s| &s.kind),
+        Some(Stmt::Reset(_))
+    ));
+}

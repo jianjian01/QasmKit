@@ -263,6 +263,7 @@ pub(crate) fn expand(
     };
     let mut directives_left = expand_options.max_include_directives;
     let mut bytes_left = expand_options.max_resolved_bytes;
+    let mut scan_options = *parse_options;
     let mut included_files: usize = 0;
     let mut expanded_weight: usize = 0;
 
@@ -518,13 +519,17 @@ pub(crate) fn expand(
                 .limit
                 .saturating_sub(diagnostics.entries.len())
                 .max(usize::from(!diagnostics.has_error));
-            let mut parsed =
-                parser::parse_include_with_limit(child_id, file.text(), parse_options, remaining);
+            let (mut parsed, tokens_left) =
+                parser::parse_include_with_limit(child_id, file.text(), &scan_options, remaining);
             for mut d in std::mem::take(&mut parsed.diagnostics) {
                 d.notes
                     .push(format_include_note(&caller_display, *span, sources));
                 diagnostics.push(d, &stack, sources);
             }
+            let Some(tokens_left) = tokens_left else {
+                break;
+            };
+            scan_options.max_tokens = tokens_left;
             let stmt_weights = parsed.statements.iter().map(stmt_weight).collect();
             let entry = Rc::new(CachedFile {
                 source_id: child_id,

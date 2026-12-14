@@ -109,9 +109,16 @@ impl BroadcastPlan {
     pub fn operands(&self) -> &[View] {
         &self.operands
     }
+    /// Returns `true` when every operand in the broadcast plan is statically resolved.
+    pub fn is_static(&self) -> bool {
+        self.operands.iter().all(|v| !v.is_dynamic())
+    }
     /// Resolve one call lazily, repeating only scalar operands.
+    ///
+    /// Returns `None` if `i >= self.width()` or if any operand is dynamic, so
+    /// callers never observe a truncated operand list.
     pub fn lane(&self, i: usize) -> Option<impl Iterator<Item = Place> + '_> {
-        (i < self.width).then(|| {
+        (i < self.width && self.is_static()).then(|| {
             self.operands
                 .iter()
                 .filter_map(move |v| v.get(if v.scalar { 0 } else { i }))
@@ -121,6 +128,16 @@ impl BroadcastPlan {
 impl Checker<'_> {
     pub(super) fn view(&mut self, id: ExprId, quantum: bool) -> Option<View> {
         let view = self.view_inner(id, quantum)?;
+        let width = view.len();
+        let scalar = view.is_scalar();
+        self.record_type(
+            id,
+            if quantum {
+                ExpressionType::Quantum { width, scalar }
+            } else {
+                ExpressionType::Classical(Value::Bits { width, scalar })
+            },
+        );
         if !view.is_dynamic() {
             self.cache_view(id, view.clone());
         }
@@ -334,6 +351,8 @@ impl Checker<'_> {
     pub(super) fn alias(&mut self, parts: &[ExprId], span: Span) -> Option<View> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let mut any_dynamic = false;
+        let mut total = 0usize;
         for &id in parts {
             let v = self.view(id, true)?;
             let site = self.program.exprs[id.0].span;
@@ -341,27 +360,29 @@ impl Checker<'_> {
                 self.error(site, "physical qubits cannot be aliased");
                 return None;
             }
+            total = total.checked_add(v.len()).or_else(|| {
+                self.issue(span, "Q3R001", "alias width limit exceeded");
+                None
+            })?;
+            if total > self.options.max_width {
+                self.issue(span, "Q3R001", "alias width limit exceeded");
+                return None;
+            }
             if parts.len() == 1 {
                 return Some(v);
             }
             if v.is_dynamic() {
-                self.runtime_check(site, RuntimeCheckKind::Distinct);
-                let total: Option<usize> = parts.iter().try_fold(0usize, |acc, &part| {
-                    let pv = if part == id {
-                        v.len()
-                    } else {
-                        self.view(part, true)?.len()
-                    };
-                    acc.checked_add(pv)
-                });
-                let total = total?;
-                if total > self.options.max_width {
-                    self.issue(span, "Q3R001", "alias width limit exceeded");
-                    return None;
+                if !any_dynamic {
+                    self.runtime_check(site, RuntimeCheckKind::Distinct);
+                    any_dynamic = true;
                 }
-                return Some(View::dynamic(total, false));
+                continue;
             }
-            self.reserve_places(&mut out, v.len(), site)?;
+            if !any_dynamic {
+                self.reserve_places(&mut out, v.len(), site)?;
+            } else if !self.spend(site, v.len()) {
+                return None;
+            }
             if !self.allocate(site, seen.try_reserve(v.len())) {
                 return None;
             }
@@ -371,8 +392,17 @@ impl Checker<'_> {
                     self.error(site, "overlapping alias operands");
                     return None;
                 }
-                out.push(p);
+                if !any_dynamic {
+                    out.push(p);
+                }
             }
+        }
+        if any_dynamic {
+            if total == 0 {
+                self.error(span, "empty alias");
+                return None;
+            }
+            return Some(View::dynamic(total, false));
         }
         if out.is_empty() {
             self.error(span, "empty alias");

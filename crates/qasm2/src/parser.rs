@@ -34,20 +34,25 @@ pub(crate) fn parse_program(
     source_id: SourceId,
     source: &str,
     options: &ParseOptions,
-) -> ParseOutput {
-    if !lexer::source_len_fits(source.len()) {
+    limit: usize,
+) -> (ParseOutput, Vec<Token>, usize) {
+    let (lexed, remaining) = lexer::scan(source_id, source, options, limit);
+    let Some(remaining) = remaining else {
         let span = Span::new(source_id, 0, 0);
-        return ParseOutput {
-            program: Program {
-                version: None,
-                statements: Vec::new(),
-                span,
+        return (
+            ParseOutput {
+                program: Program {
+                    version: None,
+                    statements: Vec::new(),
+                    span,
+                },
+                comments: Vec::new(),
+                diagnostics: lexed.diagnostics,
             },
-            comments: Vec::new(),
-            diagnostics: vec![lexer::too_large(source.len(), span)],
-        };
-    }
-    let lexed = lexer::lex(source_id, source, options);
+            lexed.tokens,
+            0,
+        );
+    };
     let mut parser = Parser {
         src: source,
         tokens: lexed.tokens,
@@ -55,16 +60,20 @@ pub(crate) fn parse_program(
         options,
         diagnostics: lexer::ParseDiagnostics {
             entries: lexed.diagnostics,
-            limit: usize::MAX,
+            limit,
         },
         last_expect_error_pos: None,
     };
     let program = parser.parse_main();
-    ParseOutput {
-        program,
-        comments: lexed.comments,
-        diagnostics: parser.diagnostics.entries,
-    }
+    (
+        ParseOutput {
+            program,
+            comments: lexed.comments,
+            diagnostics: parser.diagnostics.entries,
+        },
+        parser.tokens,
+        remaining,
+    )
 }
 
 /// Parses an included OpenQASM 2 file (`statement*`) registered as `source_id`.
@@ -73,7 +82,7 @@ pub(crate) fn parse_include(
     source: &str,
     options: &ParseOptions,
 ) -> IncludeParseOutput {
-    parse_include_with_limit(source_id, source, options, usize::MAX)
+    parse_include_with_limit(source_id, source, options, usize::MAX).0
 }
 
 pub(crate) fn parse_include_with_limit(
@@ -81,8 +90,8 @@ pub(crate) fn parse_include_with_limit(
     source: &str,
     options: &ParseOptions,
     limit: usize,
-) -> IncludeParseOutput {
-    let lexed = lexer::lex_with_limit(source_id, source, options, limit);
+) -> (IncludeParseOutput, Option<usize>) {
+    let (lexed, remaining) = lexer::scan(source_id, source, options, limit);
     let mut parser = Parser {
         src: source,
         tokens: lexed.tokens,
@@ -95,11 +104,14 @@ pub(crate) fn parse_include_with_limit(
         last_expect_error_pos: None,
     };
     let statements = parser.parse_stmt_list(StmtContext::Include);
-    IncludeParseOutput {
-        statements,
-        comments: lexed.comments,
-        diagnostics: parser.diagnostics.entries,
-    }
+    (
+        IncludeParseOutput {
+            statements,
+            comments: lexed.comments,
+            diagnostics: parser.diagnostics.entries,
+        },
+        remaining,
+    )
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2256,7 +2268,7 @@ mod tests {
         let full = parse_include(SourceId::ROOT, source, &options);
         assert!(full.diagnostics.len() >= 4);
         for limit in 0..=full.diagnostics.len() {
-            let limited = parse_include_with_limit(SourceId::ROOT, source, &options, limit);
+            let limited = parse_include_with_limit(SourceId::ROOT, source, &options, limit).0;
             assert_eq!(limited.diagnostics, full.diagnostics[..limit]);
             assert_eq!(limited.statements, full.statements);
         }

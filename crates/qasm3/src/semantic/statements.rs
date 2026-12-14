@@ -158,18 +158,7 @@ impl Checker<'_> {
             Stmt::Measure { source, target } => {
                 self.mark_side_effect();
                 if let Some(target) = target {
-                    if let Some(root_sym) = self.lvalue_root(*target)
-                        && self.immutable.contains(&root_sym)
-                    {
-                        self.error(
-                            self.program.exprs[target.0].span,
-                            "cannot assign to const, input, readonly, or stretch variable",
-                        );
-                        return;
-                    }
-                    if let Some(v) = self.view(*target, false) {
-                        self.measure(*source, &v, span)
-                    }
+                    self.measure_to_target(*source, *target, span);
                 } else {
                     self.view(*source, true);
                 }
@@ -189,6 +178,56 @@ impl Checker<'_> {
             Stmt::Error => *self.failed = true,
         }
     }
+    pub(super) fn record_measurement(&mut self, id: ExprId, source: ExprId) {
+        if let Some(ExpressionType::Quantum { width, scalar }) =
+            self.resolved.expression_type(self.instance, source)
+        {
+            self.record_type(id, ExpressionType::Classical(Value::Bits { width, scalar }));
+        }
+    }
+    pub(super) fn measure_to_target(&mut self, source: ExprId, target: ExprId, span: Span) {
+        let Some(root_sym) = self.lvalue_root(target) else {
+            self.error(
+                self.program.exprs[target.0].span,
+                "invalid assignment target",
+            );
+            return;
+        };
+        if self.immutable.contains(&root_sym) {
+            self.error(
+                self.program.exprs[target.0].span,
+                "cannot assign to const, input, readonly, or stretch variable",
+            );
+            return;
+        }
+        if matches!(
+            self.resolved.symbols[root_sym.0].kind,
+            Binding::Classical(_)
+        ) {
+            if let Some(v) = self.view(target, false) {
+                self.measure(source, &v, span);
+            }
+            return;
+        }
+        let target_ty = self.eval(target);
+        match target_ty {
+            Value::Bits { width, scalar } | Value::BitString { width, scalar, .. } => {
+                if let Some(v) = self.view(source, true)
+                    && (v.len() != width || v.is_scalar() != scalar)
+                {
+                    self.error(
+                        span,
+                        "measurement source and destination must have the same shape",
+                    );
+                }
+            }
+            Value::Error => {}
+            _ => self.error(
+                self.program.exprs[target.0].span,
+                "expected writable bit storage",
+            ),
+        }
+    }
     pub(super) fn measure(&mut self, source: ExprId, target: &View, span: Span) {
         if let Some(v) = self.view(source, true)
             && (v.len() != target.len() || v.is_scalar() != target.is_scalar())
@@ -203,6 +242,7 @@ impl Checker<'_> {
         let node = &self.program.exprs[id.0];
         if let Expr::Measure(source) = node.kind {
             self.measure(source, target, node.span);
+            self.record_measurement(id, source);
         } else {
             match self.eval(id).promoted() {
                 Value::Bits { width, scalar } | Value::BitString { width, scalar, .. }

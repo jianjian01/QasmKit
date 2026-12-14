@@ -1117,26 +1117,89 @@ fn unwrap_condition(mut op: &ResolvedOp) -> (Option<&Condition>, &ResolvedOp) {
     (outermost, op)
 }
 
+/// Target selected by name resolution. Gate formals are scoped by their gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    /// Global quantum register.
+    QReg(QRegId),
+    /// Global classical register.
+    CReg(CRegId),
+    /// Global gate declaration.
+    Gate(GateId),
+    /// Gate angle parameter.
+    Param(GateId, ParamId),
+    /// Gate qubit parameter.
+    Qubit(GateId, GateQubitId),
+}
+
+/// Successfully bound identifier occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference {
+    /// Exact identifier span.
+    pub span: Span,
+    /// Selected declaration.
+    pub target: Binding,
+}
+
+/// OpenQASM 2 gate argument expressions use real-valued angle arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprType {
+    /// A numeric expression, including integer literals and formal parameters.
+    Angle,
+    /// A malformed expression or one containing an invalid name or operand.
+    Error,
+}
+
+/// Semantic type of one expression occurrence in the expanded syntax tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expression {
+    /// Original source range, including parentheses for a group.
+    pub span: Span,
+    /// Type determined during name and operand resolution, before evaluation.
+    pub ty: ExprType,
+}
+
 /// Semantic representation whose fields are private and indexed by handle IDs
 /// produced during analysis. May be incomplete when retrieved from an analysis
 /// result that encountered errors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedProgram {
+    references: Vec<Reference>,
+    expressions: Vec<Expression>,
     version: Option<Version>,
     qregs: Vec<QRegSymbol>,
     cregs: Vec<CRegSymbol>,
     gates: Vec<GateSymbol>,
     operations: Vec<ResolvedOp>,
+    qreg_index: std::collections::HashMap<String, usize>,
+    creg_index: std::collections::HashMap<String, usize>,
+    gate_index: std::collections::HashMap<String, usize>,
 }
 
 impl ResolvedProgram {
+    /// Bound uses, including gate bodies. Language keywords U and CX are not names.
+    pub fn references(&self) -> &[Reference] {
+        &self.references
+    }
+
+    /// Expression occurrences in expansion order, children before their parent.
+    /// Partial programs retain occurrences even in rejected statements.
+    pub fn expressions(&self) -> &[Expression] {
+        &self.expressions
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             version: None,
+            references: Vec::new(),
+            expressions: Vec::new(),
             qregs: Vec::new(),
             cregs: Vec::new(),
             gates: Vec::new(),
             operations: Vec::new(),
+            qreg_index: std::collections::HashMap::new(),
+            creg_index: std::collections::HashMap::new(),
+            gate_index: std::collections::HashMap::new(),
         }
     }
 
@@ -1146,13 +1209,32 @@ impl ResolvedProgram {
         cregs: Vec<CRegSymbol>,
         gates: Vec<GateSymbol>,
         operations: Vec<ResolvedOp>,
+        references: Vec<Reference>,
+        expressions: Vec<Expression>,
     ) -> Self {
+        let mut qreg_index = std::collections::HashMap::with_capacity(qregs.len());
+        for (i, sym) in qregs.iter().enumerate() {
+            qreg_index.entry(sym.name().to_string()).or_insert(i);
+        }
+        let mut creg_index = std::collections::HashMap::with_capacity(cregs.len());
+        for (i, sym) in cregs.iter().enumerate() {
+            creg_index.entry(sym.name().to_string()).or_insert(i);
+        }
+        let mut gate_index = std::collections::HashMap::with_capacity(gates.len());
+        for (i, sym) in gates.iter().enumerate() {
+            gate_index.entry(sym.name().to_string()).or_insert(i);
+        }
         Self {
             version,
             qregs,
             cregs,
             gates,
             operations,
+            references,
+            expressions,
+            qreg_index,
+            creg_index,
+            gate_index,
         }
     }
 
@@ -1178,7 +1260,7 @@ impl ResolvedProgram {
 
     /// Looks up a quantum register by its declared name.
     pub fn qreg_by_name(&self, name: &str) -> Option<&QRegSymbol> {
-        self.qregs.iter().find(|sym| sym.name() == name)
+        self.qreg_index.get(name).and_then(|&i| self.qregs.get(i))
     }
 
     /// Returns the total number of qubits across all declared quantum registers,
@@ -1204,7 +1286,7 @@ impl ResolvedProgram {
 
     /// Looks up a classical register by its declared name.
     pub fn creg_by_name(&self, name: &str) -> Option<&CRegSymbol> {
-        self.cregs.iter().find(|sym| sym.name() == name)
+        self.creg_index.get(name).and_then(|&i| self.cregs.get(i))
     }
 
     /// Returns the total number of classical bits across all declared classical
@@ -1230,7 +1312,7 @@ impl ResolvedProgram {
 
     /// Looks up a gate declaration or custom built-in by its name.
     pub fn gate_by_name(&self, name: &str) -> Option<&GateSymbol> {
-        self.gates.iter().find(|sym| sym.name() == name)
+        self.gate_index.get(name).and_then(|&i| self.gates.get(i))
     }
 
     /// Returns all resolved top-level operations in source order.

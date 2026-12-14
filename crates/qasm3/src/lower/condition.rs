@@ -37,7 +37,7 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or_else(|| unsupported(s, "missing storage layout"))?;
         for i in 0..view.len() {
-            self.facts[layout.base + i].ready = true;
+            self.mark_ready(layout.base + i);
         }
         Ok(())
     }
@@ -66,26 +66,48 @@ impl<'a> Lower<'a> {
             span: s,
         })?;
 
-        self.spend(self.facts.len().saturating_mul(2), s)?;
-        let mut entry_facts = vector(self.facts.len(), s)?;
-        entry_facts.extend_from_slice(&self.facts);
-
-        let then_ir = self.new_block(s)?;
-        self.body(then_block, then_ir, depth)?;
-        let then_facts = std::mem::replace(&mut self.facts, entry_facts);
-
-        let else_ir = if let Some(eb) = else_block {
-            let id = self.new_block(s)?;
-            self.body(eb, id, depth)?;
-            Some(id)
+        let (then_ir, else_ir) = if self.unready == 0 {
+            // Fast path: all storage is already definitely initialized on entry.
+            let then_ir = self.new_block(s)?;
+            self.body(then_block, then_ir, depth)?;
+            let else_ir = if let Some(eb) = else_block {
+                let id = self.new_block(s)?;
+                self.body(eb, id, depth)?;
+                Some(id)
+            } else {
+                None
+            };
+            (then_ir, else_ir)
         } else {
-            None
-        };
+            self.spend(self.facts.len().saturating_mul(2), s)?;
+            let mut entry_facts = vector(self.facts.len(), s)?;
+            entry_facts.extend_from_slice(&self.facts);
+            let entry_unready = self.unready;
 
-        // Join initialization facts across both control-flow paths.
-        for (dst, src) in self.facts.iter_mut().zip(then_facts) {
-            dst.ready &= src.ready;
-        }
+            let then_ir = self.new_block(s)?;
+            self.body(then_block, then_ir, depth)?;
+            let then_facts = std::mem::replace(&mut self.facts, entry_facts);
+            self.unready = entry_unready;
+
+            let else_ir = if let Some(eb) = else_block {
+                let id = self.new_block(s)?;
+                self.body(eb, id, depth)?;
+                Some(id)
+            } else {
+                None
+            };
+
+            // Join initialization facts across both control-flow paths.
+            let mut unready = 0usize;
+            for (dst, src) in self.facts.iter_mut().zip(then_facts) {
+                dst.ready &= src.ready;
+                if !dst.ready {
+                    unready += 1;
+                }
+            }
+            self.unready = unready;
+            (then_ir, else_ir)
+        };
 
         let (ir_then, ir_else) = if swap {
             let empty_or_else = match else_ir {
@@ -164,11 +186,18 @@ impl<'a> Lower<'a> {
             return wide.try_clone().ok();
         }
         let n = match self.value(id)? {
-            Value::Int(Some(n)) | Value::UInt(Some(n)) | Value::SizedInt { value: Some(n), .. }
-                if n >= 0 =>
-            {
-                n as u128
-            }
+            Value::Int(Some(n))
+            | Value::SizedInt {
+                unsigned: false,
+                value: Some(n),
+                ..
+            } if n >= 0 => n as u128,
+            Value::UInt(Some(u)) => u,
+            Value::SizedInt {
+                unsigned: true,
+                value: Some(n),
+                ..
+            } => n as u128,
             Value::BitString {
                 value,
                 scalar: false,
@@ -179,12 +208,73 @@ impl<'a> Lower<'a> {
         UnsignedInt::from_decimal_str(&n.to_string())
     }
 
+    fn scalar_bit(&self, id: ExprId) -> Option<(ir::VarId, Layout)> {
+        let id = self.unwrap_paren(id);
+        let node = &self.program().exprs[id.0];
+        let Expr::Ident(_) = &node.kind else {
+            return None;
+        };
+        let sym = self.symbols.get(&(self.instance, node.span)).copied()?;
+        let Binding::Classical(view) = self.binding(sym) else {
+            return None;
+        };
+        if !view.is_scalar() {
+            return None;
+        }
+        let layout = self.layout.get(&sym).copied()?;
+        let var = ir::VarId::new(layout.index);
+        if self.ir.vars[var.index()].ty == ir::ClassicalType::Bit {
+            Some((var, layout))
+        } else {
+            None
+        }
+    }
+
+    fn const_bit(&self, id: ExprId) -> Option<UnsignedInt> {
+        let n = match self.value(id)? {
+            Value::Int(Some(0))
+            | Value::UInt(Some(0))
+            | Value::SizedInt { value: Some(0), .. }
+            | Value::Bool(Some(false))
+            | Value::BitString {
+                value: 0, width: 1, ..
+            } => 0u64,
+            Value::Int(Some(1))
+            | Value::UInt(Some(1))
+            | Value::SizedInt { value: Some(1), .. }
+            | Value::Bool(Some(true))
+            | Value::BitString {
+                value: 1, width: 1, ..
+            } => 1u64,
+            _ => return None,
+        };
+        Some(UnsignedInt::from(n))
+    }
+
     fn extract_condition(&self, cond_id: ExprId) -> Result<(ir::VarId, UnsignedInt, bool)> {
         let cond_id = self.unwrap_paren(cond_id);
         let node = &self.program().exprs[cond_id.0];
         let s = node.span;
+        if let Some((var, layout)) = self.scalar_bit(cond_id) {
+            self.check_reg_ready(layout, 1, s)?;
+            return Ok((var, UnsignedInt::from(1u64), false));
+        }
         match &node.kind {
+            Expr::Unary { op, value } if op == "!" => {
+                if let Some((var, layout)) = self.scalar_bit(*value) {
+                    self.check_reg_ready(layout, 1, s)?;
+                    return Ok((var, UnsignedInt::from(0u64), false));
+                }
+                Err(unsupported(
+                    s,
+                    "condition cannot be lowered to executable IR equality",
+                ))
+            }
             Expr::Cast { ty, value } if ty.name.text == "bool" => {
+                if let Some((var, layout)) = self.scalar_bit(*value) {
+                    self.check_reg_ready(layout, 1, s)?;
+                    return Ok((var, UnsignedInt::from(1u64), false));
+                }
                 if let Some((var, width, layout)) = self.whole_bitreg(*value) {
                     self.check_reg_ready(layout, width, s)?;
                     if width == 1 {
@@ -194,12 +284,18 @@ impl<'a> Lower<'a> {
                 }
                 Err(unsupported(
                     s,
-                    "condition requires a whole bit register equality or bool(bit[n])",
+                    "condition requires a scalar bit, whole bit register equality, or bool(bit[n])",
                 ))
             }
             Expr::Binary { op, left, right } if matches!(op.as_str(), "==" | "!=") => {
                 let swap = op == "!=";
                 for (reg_expr, val_expr) in [(*left, *right), (*right, *left)] {
+                    if let Some((var, layout)) = self.scalar_bit(reg_expr)
+                        && let Some(k) = self.const_bit(val_expr)
+                    {
+                        self.check_reg_ready(layout, 1, s)?;
+                        return Ok((var, k, swap));
+                    }
                     if let Some((var, width, layout)) = self.whole_bitreg(reg_expr)
                         && let Some(k) = self.const_unsigned(val_expr)
                     {
@@ -209,7 +305,7 @@ impl<'a> Lower<'a> {
                 }
                 Err(unsupported(
                     s,
-                    "condition requires whole bit register comparison against a compile-time constant",
+                    "condition requires scalar bit or whole bit register comparison against a compile-time constant",
                 ))
             }
             _ => Err(unsupported(

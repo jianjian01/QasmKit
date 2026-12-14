@@ -32,7 +32,7 @@ impl Checker<'_> {
         if extent == 0 {
             Ok(Value::UInt(None))
         } else {
-            Ok(Value::UInt(Some(extent as i128)))
+            Ok(Value::UInt(Some(extent as u128)))
         }
     }
 

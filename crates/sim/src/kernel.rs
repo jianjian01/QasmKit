@@ -621,7 +621,7 @@ impl<A: Amplitude> Blocks<'_, '_, A> {
             address
         });
         let mut columns = [[A::ZERO; N]; N];
-        for (column, src) in columns.iter_mut().zip(matrix.chunks_exact(N)) {
+        for (column, src) in columns.iter_mut().zip(matrix.as_chunks::<N>().0) {
             for (dst, &z) in column.iter_mut().zip(src) {
                 *dst = A::narrow(z);
             }

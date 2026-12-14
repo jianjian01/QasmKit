@@ -187,6 +187,12 @@ impl Simulator {
         }
         let lowered = lower(ir, &mut budget, samples)?;
         let ir = lowered.as_ref().unwrap_or(ir);
+        let pruned = if samples && !tableau && patches.is_none() {
+            prune_prefix_resets(ir, &mut budget)?
+        } else {
+            None
+        };
+        let ir = pruned.as_ref().unwrap_or(ir);
         let dynamic = tableau
             || samples
                 && matches!(
@@ -738,4 +744,81 @@ impl Evaluator {
             Err(invalid())
         }
     }
+}
+
+fn prune_prefix_resets(
+    ir: &VerifiedIr,
+    budget: &mut Budget,
+) -> Result<Option<VerifiedIr>, SimError> {
+    if !ir
+        .capabilities()
+        .contains(qasmkit_ir::IrCapabilities::RESET)
+    {
+        return Ok(None);
+    }
+    let width = ir.num_qubits() as usize;
+    let entry_idx = ir.entry().index();
+    let ops = &ir.blocks()[entry_idx].ops;
+    budget.work(width.saturating_add(ops.len()))?;
+    let mut touched = budget.reserve(width)?;
+    touched.resize(width, false);
+    let mut drop_indices = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            Op::Reset {
+                qubit: qasmkit_ir::QubitOperand::Static(q),
+                ..
+            } => {
+                let qi = q.index();
+                if qi < width && !touched[qi] {
+                    drop_indices
+                        .try_reserve(1)
+                        .map_err(|_| SimError::Overflow)?;
+                    drop_indices.push(idx);
+                }
+            }
+            Op::GateCall {
+                modifiers, targets, ..
+            } => {
+                for m in modifiers {
+                    if let qasmkit_ir::Modifier::Controls(cs) = m {
+                        for c in cs {
+                            if let qasmkit_ir::QubitOperand::Static(q) = c.qubit {
+                                touched[q.index()] = true;
+                            }
+                        }
+                    }
+                }
+                for q in targets {
+                    if let qasmkit_ir::QubitOperand::Static(q) = q {
+                        touched[q.index()] = true;
+                    }
+                }
+            }
+            Op::Barrier { .. } => {}
+            _ => break,
+        }
+    }
+    if drop_indices.is_empty() {
+        return Ok(None);
+    }
+    budget.work(ops.len())?;
+    let mut program = ir.program().clone();
+    let mut drop_pos = 0usize;
+    let mut idx = 0usize;
+    program.blocks[entry_idx].ops.retain(|_| {
+        let keep = if drop_pos < drop_indices.len() && drop_indices[drop_pos] == idx {
+            drop_pos += 1;
+            false
+        } else {
+            true
+        };
+        idx += 1;
+        keep
+    });
+    let verify = qasmkit_ir::VerifyOptions::default();
+    let verified = program
+        .into_verified(&verify)
+        .map_err(|_| SimError::Invalid("prefix reset pruning produced invalid IR"))?;
+    Ok(Some(verified))
 }

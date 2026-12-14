@@ -19,9 +19,10 @@ use crate::lexer;
 use crate::options::SemanticOptions;
 use crate::parser;
 use crate::resolved::{
-    AnalyzeOutput, BarrierTargets, CRegId, CRegSymbol, Clbit, ClbitRef, Condition, ConstAngle,
-    GateBarrierTargets, GateExpr, GateId, GateKind, GateQubitId, GateSymbol, ParamId, QRegId,
-    QRegSymbol, Qubit, QubitRef, ResolvedConstExpr, ResolvedGateOp, ResolvedOp, ResolvedProgram,
+    AnalyzeOutput, BarrierTargets, Binding, CRegId, CRegSymbol, Clbit, ClbitRef, Condition,
+    ConstAngle, ExprType, Expression, GateBarrierTargets, GateExpr, GateId, GateKind, GateQubitId,
+    GateSymbol, ParamId, QRegId, QRegSymbol, Qubit, QubitRef, Reference, ResolvedConstExpr,
+    ResolvedGateOp, ResolvedOp, ResolvedProgram,
 };
 use crate::token::TokenKind;
 
@@ -59,7 +60,8 @@ pub(crate) fn is_valid_real_literal(raw: &str) -> bool {
     if !has_int && !has_frac {
         return false;
     }
-    let has_exp = if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+    let has_exp = i < bytes.len() && matches!(bytes[i], b'e' | b'E');
+    if has_exp {
         i += 1;
         if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
             i += 1;
@@ -71,10 +73,7 @@ pub(crate) fn is_valid_real_literal(raw: &str) -> bool {
         if i == exp_start {
             return false;
         }
-        true
-    } else {
-        false
-    };
+    }
     i == bytes.len() && (has_dot || has_exp)
 }
 
@@ -112,6 +111,7 @@ pub(crate) fn analyze_program(
     statements: &[Stmt],
     options: &SemanticOptions,
     embedded: &crate::expand::EmbeddedSources,
+    diagnostic_limit: usize,
 ) -> AnalyzeOutput {
     let mut analyzer = Analyzer {
         embedded,
@@ -122,7 +122,11 @@ pub(crate) fn analyze_program(
         cregs: Vec::new(),
         gates: Vec::new(),
         operations: Vec::new(),
+        references: Vec::new(),
+        expressions: Vec::new(),
         diagnostics: Vec::new(),
+        diagnostic_limit,
+        has_error: false,
         complete: true,
     };
 
@@ -146,6 +150,8 @@ pub(crate) fn analyze_program(
         analyzer.cregs,
         analyzer.gates,
         analyzer.operations,
+        analyzer.references,
+        analyzer.expressions,
     );
     AnalyzeOutput::new(program, analyzer.complete, analyzer.diagnostics)
 }
@@ -177,7 +183,11 @@ struct Analyzer<'a> {
     cregs: Vec<CRegSymbol>,
     gates: Vec<GateSymbol>,
     operations: Vec<ResolvedOp>,
+    references: Vec<Reference>,
+    expressions: Vec<Expression>,
     diagnostics: Vec<Diagnostic>,
+    diagnostic_limit: usize,
+    has_error: bool,
     complete: bool,
 }
 
@@ -188,6 +198,14 @@ impl Analyzer<'_> {
         if diagnostic.is_error() {
             self.complete = false;
         }
+        if self.diagnostics.len() >= self.diagnostic_limit {
+            // Keep the first error visible if earlier warnings filled the budget.
+            if !diagnostic.is_error() || self.has_error {
+                return;
+            }
+            self.diagnostics.pop();
+        }
+        self.has_error |= diagnostic.is_error();
         self.diagnostics.push(diagnostic);
     }
 
@@ -515,6 +533,7 @@ impl Analyzer<'_> {
             return;
         }
         let (locals, qubit_count, header_ok) = self.resolve_gate_header(&decl.params, &decl.qubits);
+        let first_reference = self.references.len();
         let mut body = Vec::with_capacity(decl.body.len());
         let mut body_ok = true;
         for op in &decl.body {
@@ -527,10 +546,12 @@ impl Analyzer<'_> {
             }
         }
         if !header_ok || !body_ok {
+            self.references.truncate(first_reference);
             self.complete = false;
             return;
         }
         let Ok(raw_id) = u32::try_from(self.gates.len()) else {
+            self.references.truncate(first_reference);
             self.complete = false;
             return;
         };
@@ -763,7 +784,13 @@ impl Analyzer<'_> {
             return None;
         }
         match locals.get(ident.name.as_str()).map(|(sym, _)| *sym) {
-            Some(LocalSymbol::Qubit(id)) => Some(id),
+            Some(LocalSymbol::Qubit(id)) => {
+                self.references.push(Reference {
+                    span: ident.span,
+                    target: Binding::Qubit(GateId::new(u32::try_from(self.gates.len()).ok()?), id),
+                });
+                Some(id)
+            }
             Some(LocalSymbol::Ambiguous) => None,
             Some(LocalSymbol::Param(_)) => {
                 self.emit(error(
@@ -815,7 +842,13 @@ impl Analyzer<'_> {
             return None;
         }
         match self.globals.get(&name.name).copied() {
-            Some(GlobalSymbol::Gate(id)) => Some(id),
+            Some(GlobalSymbol::Gate(id)) => {
+                self.references.push(Reference {
+                    span: name.span,
+                    target: Binding::Gate(id),
+                });
+                Some(id)
+            }
             Some(GlobalSymbol::QReg(_)) => {
                 if let Some((_, locals)) = gate_ctx {
                     self.emit_gate_body_non_gate_callee(name, locals, true);
@@ -1100,7 +1133,13 @@ impl Analyzer<'_> {
             None
         } else {
             match self.globals.get(&condition.register.name).copied() {
-                Some(GlobalSymbol::CReg(id)) => Some(id),
+                Some(GlobalSymbol::CReg(id)) => {
+                    self.references.push(Reference {
+                        span: condition.register.span,
+                        target: Binding::CReg(id),
+                    });
+                    Some(id)
+                }
                 Some(GlobalSymbol::QReg(_)) => {
                     self.emit(error(
                         diag::Q2S004,
@@ -1183,7 +1222,13 @@ impl Analyzer<'_> {
         }
         let preview = name_snippet(&name.name);
         let id = match self.globals.get(&name.name).copied() {
-            Some(GlobalSymbol::QReg(id)) => id,
+            Some(GlobalSymbol::QReg(id)) => {
+                self.references.push(Reference {
+                    span: name.span,
+                    target: Binding::QReg(id),
+                });
+                id
+            }
             Some(GlobalSymbol::CReg(_)) => {
                 self.emit(error(
                     diag::Q2S004,
@@ -1233,7 +1278,13 @@ impl Analyzer<'_> {
         }
         let preview = name_snippet(&name.name);
         let id = match self.globals.get(&name.name).copied() {
-            Some(GlobalSymbol::CReg(id)) => id,
+            Some(GlobalSymbol::CReg(id)) => {
+                self.references.push(Reference {
+                    span: name.span,
+                    target: Binding::CReg(id),
+                });
+                id
+            }
             Some(GlobalSymbol::QReg(_)) => {
                 self.emit(error(
                     diag::Q2S004,
@@ -1505,6 +1556,19 @@ impl Analyzer<'_> {
     }
 
     fn resolve_const_expr(&mut self, expr: &Expr) -> Option<ResolvedConstExpr> {
+        let result = self.resolve_const_expr_inner(expr);
+        self.expressions.push(Expression {
+            span: expr.span(),
+            ty: if result.is_some() {
+                ExprType::Angle
+            } else {
+                ExprType::Error
+            },
+        });
+        result
+    }
+
+    fn resolve_const_expr_inner(&mut self, expr: &Expr) -> Option<ResolvedConstExpr> {
         match expr {
             Expr::Real(lit) => {
                 if !is_valid_real_literal(&lit.raw) {
@@ -1566,6 +1630,23 @@ impl Analyzer<'_> {
     }
 
     fn resolve_gate_expr(&mut self, expr: &Expr, locals: &GateLocals<'_>) -> Option<GateExpr> {
+        let result = self.resolve_gate_expr_inner(expr, locals);
+        self.expressions.push(Expression {
+            span: expr.span(),
+            ty: if result.is_some() {
+                ExprType::Angle
+            } else {
+                ExprType::Error
+            },
+        });
+        result
+    }
+
+    fn resolve_gate_expr_inner(
+        &mut self,
+        expr: &Expr,
+        locals: &GateLocals<'_>,
+    ) -> Option<GateExpr> {
         match expr {
             Expr::Real(lit) => {
                 if !is_valid_real_literal(&lit.raw) {
@@ -1592,7 +1673,16 @@ impl Analyzer<'_> {
                     return None;
                 }
                 match locals.get(ident.name.as_str()).map(|(sym, _)| *sym) {
-                    Some(LocalSymbol::Param(id)) => Some(GateExpr::Param(id)),
+                    Some(LocalSymbol::Param(id)) => {
+                        self.references.push(Reference {
+                            span: ident.span,
+                            target: Binding::Param(
+                                GateId::new(u32::try_from(self.gates.len()).ok()?),
+                                id,
+                            ),
+                        });
+                        Some(GateExpr::Param(id))
+                    }
                     Some(LocalSymbol::Ambiguous) => None,
                     Some(LocalSymbol::Qubit(_)) => {
                         self.emit(error(
@@ -1644,6 +1734,84 @@ impl Analyzer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_types_preserve_scope_and_include_spans() {
+        use ExprType::{Angle, Error};
+        let mut resolver = qasmkit_common::MemoryIncludeResolver::new();
+        resolver.insert("g.inc", "gate g(t) a { U(-sin((t+pi)),a,0.5) a; }");
+        let out = crate::analyze_with_options(
+            "main",
+            r#"OPENQASM 2.0; include "g.inc"; qreg q[1]; U(t+2,0,pi) q;"#,
+            &resolver,
+            &crate::AnalyzeOptions::default(),
+        );
+        assert!(out.has_errors());
+        let expressions = out.partial_program().expressions();
+        let typed: Vec<_> = expressions
+            .iter()
+            .map(|e| (out.sources().slice(e.span).unwrap(), e.ty))
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                ("t", Angle),
+                ("pi", Angle),
+                ("t+pi", Angle),
+                ("(t+pi)", Angle),
+                ("sin((t+pi))", Angle),
+                ("-sin((t+pi))", Angle),
+                ("a", Error),
+                ("0.5", Angle),
+                ("t", Error),
+                ("2", Angle),
+                ("t+2", Error),
+                ("0", Angle),
+                ("pi", Angle),
+            ]
+        );
+        assert_ne!(expressions[0].span.source, expressions[8].span.source);
+        let spans: Vec<_> = out
+            .diagnostics()
+            .iter()
+            .filter_map(Diagnostic::primary_span)
+            .collect();
+        assert_eq!(spans, [expressions[6].span, expressions[8].span]);
+    }
+
+    #[test]
+    fn verified_expression_types_include_conditional_calls() {
+        let out = crate::analyze(
+            "main",
+            "OPENQASM 2.0; qreg q[1]; creg c[1]; if(c==0) U(pi/2,0,1) q;",
+        );
+        let expressions = out.verified().unwrap().expressions();
+        assert_eq!(expressions.len(), 5);
+        assert!(expressions.iter().all(|e| e.ty == ExprType::Angle));
+    }
+
+    #[test]
+    fn invalid_gate_references_do_not_leak_into_the_next_gate() {
+        let out = crate::analyze(
+            "main",
+            "OPENQASM 2.0; gate bad a { U(0,0,0) a; missing a; } gate ok(t) b { U(t,0,0) b; } qreg b[1]; ok(0) b;",
+        );
+        assert!(out.has_errors());
+        let program = out.partial_program();
+        let gate = program.gate_by_name("ok").unwrap().id();
+        let refs = program.references();
+        assert_eq!(refs.len(), 4);
+        for r in refs {
+            let expected = match r.target {
+                Binding::Param(g, _) if g == gate => "t",
+                Binding::Qubit(g, _) if g == gate => "b",
+                Binding::Gate(g) if g == gate => "ok",
+                Binding::QReg(_) => "b",
+                _ => panic!("unexpected binding {r:?}"),
+            };
+            assert_eq!(out.sources().slice(r.span), Some(expected));
+        }
+    }
 
     #[test]
     fn raw_literal_validators_match_spec() {
