@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "qasmkit"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "qasmkit-cli"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
@@ -139,18 +139,18 @@ dependencies = [
 
 [[package]]
 name = "qasmkit-common"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 
 [[package]]
 name = "qasmkit-ir"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
 ]
 
 [[package]]
 name = "qasmkit-python"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "pyo3",
  "qasmkit-common",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "qasmkit-qasm2"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "qasmkit-qasm3"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "qasmkit-sim"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "qasmkit-common",
  "qasmkit-ir",
