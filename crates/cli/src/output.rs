@@ -430,22 +430,34 @@ where
 {
     let mut file = match OpenOptions::new().write(true).create_new(true).open(dest) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(dest).map_err(|source| FileWriteError::Io {
-                display: display.to_owned(),
-                action: "inspect",
-                source,
-            })?;
-            if !meta.file_type().is_file() {
-                return Err(FileWriteError::NotRegularFile {
-                    display: display.to_owned(),
-                });
-            }
-            return Err(FileWriteError::AlreadyExists {
-                display: display.to_owned(),
-            });
-        }
         Err(source) => {
+            if matches!(
+                source.kind(),
+                io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::IsADirectory
+            ) {
+                match fs::symlink_metadata(dest) {
+                    Ok(meta) if !meta.file_type().is_file() => {
+                        return Err(FileWriteError::NotRegularFile {
+                            display: display.to_owned(),
+                        });
+                    }
+                    Ok(_) if source.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(FileWriteError::AlreadyExists {
+                            display: display.to_owned(),
+                        });
+                    }
+                    Err(meta_err) if source.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(FileWriteError::Io {
+                            display: display.to_owned(),
+                            action: "inspect",
+                            source: meta_err,
+                        });
+                    }
+                    _ => {}
+                }
+            }
             return Err(FileWriteError::Io {
                 display: display.to_owned(),
                 action: "create",
