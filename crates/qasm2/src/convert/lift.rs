@@ -542,26 +542,29 @@ impl<'a> Lifter<'a> {
             .map_err(|_| FromIrError::AllocationFailed { span: Span::DUMMY })?;
         for (idx, reg) in self.ir.qregs().iter().enumerate() {
             claim(&reg.name, reg.span, &mut self.work)?;
-            if reg.len > 0 {
-                let end =
-                    reg.offset
-                        .checked_add(reg.len)
-                        .ok_or(FromIrError::InternalInvariant {
-                            detail: "verified qreg interval overflow",
-                            span: reg.span,
-                        })?;
-                push(
-                    &mut self.sorted_qregs,
-                    RegInterval {
-                        offset: reg.offset,
-                        end,
-                        reg_idx: idx,
-                    },
-                    reg.span,
-                )?;
-            }
+            let end = reg
+                .offset
+                .checked_add(reg.len)
+                .ok_or(FromIrError::InternalInvariant {
+                    detail: "verified qreg interval overflow",
+                    span: reg.span,
+                })?;
+            push(
+                &mut self.sorted_qregs,
+                RegInterval {
+                    offset: reg.offset,
+                    end,
+                    reg_idx: idx,
+                },
+                reg.span,
+            )?;
         }
-        self.sorted_qregs.sort_unstable_by_key(|r| r.offset);
+        // Preserve declaration order for consecutive zero-width registers while
+        // placing them before a non-empty register at the same offset. This
+        // keeps `resolve_qubit`'s partition lookup pointing at the non-empty
+        // interval and emits all declarations, including `qreg z[0]`.
+        self.sorted_qregs
+            .sort_unstable_by_key(|r| (r.offset, r.end, r.reg_idx));
 
         for var in self.ir.vars() {
             if var.scope != VarScope::Global {
@@ -1336,6 +1339,10 @@ impl<'a> Lifter<'a> {
                 });
             }
             let reg = &self.ir.qregs()[interval.reg_idx];
+            if interval.end == interval.offset {
+                cursor = interval.end;
+                continue;
+            }
             if interval.end <= limit {
                 push(
                     &mut args,

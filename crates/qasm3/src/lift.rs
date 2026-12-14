@@ -1,6 +1,7 @@
 //! Checked IR export to OpenQASM 3.
 use qasmkit_common::{Diagnostic, Span, Version};
 use qasmkit_ir::*;
+use std::f64::consts::{PI, TAU};
 use std::fmt::{Arguments, Write};
 
 /// Execution contract for all input wires.
@@ -95,6 +96,60 @@ fn filled<T: Copy>(n: usize, value: T, s: Span) -> Result<Vec<T>> {
     v.try_reserve_exact(n).map_err(|_| limit(s))?;
     v.resize(n, value);
     Ok(v)
+}
+
+fn const_param_f64(ir: &IrProgram, param: Param) -> Option<f64> {
+    let node = match param {
+        Param::Float(value) => return Some(value),
+        Param::Expr(id) => fold_const_node(ir, id, 0)?,
+    };
+    match node {
+        ExprNode::Float(value, _) => Some(value),
+        ExprNode::Int(value, _) => Some(value as f64),
+        ExprNode::UnsignedInt(value, _) => value.as_str().parse().ok(),
+        ExprNode::Pi(_) => Some(PI),
+        _ => None,
+    }
+}
+
+fn fold_const_node(ir: &IrProgram, id: ExprId, depth: usize) -> Option<ExprNode> {
+    if depth > 40 {
+        return None;
+    }
+    let node = &ir.exprs[id.index()];
+    let folded = match node {
+        ExprNode::Float(..) | ExprNode::Int(..) | ExprNode::UnsignedInt(..) | ExprNode::Pi(_) => {
+            node.fold_numeric(&[]).ok().flatten()?
+        }
+        ExprNode::GateParam(..) => return None,
+        ExprNode::Unary { operand, .. } => {
+            let value = fold_const_node(ir, *operand, depth + 1)?;
+            node.fold_numeric(&[Some(&value)]).ok().flatten()?
+        }
+        ExprNode::Binary { lhs, rhs, .. } => {
+            let left = fold_const_node(ir, *lhs, depth + 1)?;
+            let right = fold_const_node(ir, *rhs, depth + 1)?;
+            node.fold_numeric(&[Some(&left), Some(&right)])
+                .ok()
+                .flatten()?
+        }
+        ExprNode::MathCall { args, .. } => match args.as_slice() {
+            [arg] => {
+                let value = fold_const_node(ir, *arg, depth + 1)?;
+                node.fold_numeric(&[Some(&value)]).ok().flatten()?
+            }
+            [left, right] => {
+                let left = fold_const_node(ir, *left, depth + 1)?;
+                let right = fold_const_node(ir, *right, depth + 1)?;
+                node.fold_numeric(&[Some(&left), Some(&right)])
+                    .ok()
+                    .flatten()?
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(folded)
 }
 
 /// Validate and export a self-initializing IR program to OpenQASM 3.0.
@@ -406,7 +461,7 @@ impl Export<'_> {
                     params,
                     targets,
                     ..
-                } => self.call(*target, modifiers, params, targets, |out, q| {
+                } => self.call(*target, modifiers, params, targets, &|out, q| {
                     let i = q.index();
                     emit!(out, "b{i}");
                     Ok(())
@@ -449,7 +504,7 @@ impl Export<'_> {
         mods: &[Modifier<Q>],
         params: &[Param],
         targets: &[Q],
-        wire: impl Fn(&mut Self, Q) -> Result<()>,
+        wire: &impl Fn(&mut Self, Q) -> Result<()>,
     ) -> Result<()> {
         for m in mods {
             match m {
@@ -512,6 +567,71 @@ impl Export<'_> {
             j += 1
         }
         emit!(self, ";\n");
+        self.emit_angle_wrap_correction(target, mods, params, targets, wire)
+    }
+
+    /// QASM 3 gate parameters are angles. When an IR standard gate carries a
+    /// real parameter, the QASM 3 angle conversion reduces it modulo 2π. Add
+    /// the corresponding phase correction so the lifted source still
+    /// represents the IR gate exactly.
+    fn emit_angle_wrap_correction<Q: Copy>(
+        &mut self,
+        target: GateTarget,
+        mods: &[Modifier<Q>],
+        params: &[Param],
+        targets: &[Q],
+        wire: &impl Fn(&mut Self, Q) -> Result<()>,
+    ) -> Result<()> {
+        let GateTarget::Standard(gate) = target else {
+            return Ok(());
+        };
+        let [param] = params else {
+            // Symbolic parameters depend on outer gate parameters; they are
+            // handled by the gate argument domain when such a gate is called.
+            return Ok(());
+        };
+        let Some(angle) = const_param_f64(self.ir, *param) else {
+            return Ok(());
+        };
+        if !angle.is_finite() {
+            return Ok(());
+        }
+        let turns = (angle / TAU).floor();
+        if turns.rem_euclid(2.0) == 0.0 {
+            return Ok(());
+        }
+        let global_correction = matches!(
+            gate,
+            StandardGate::Rx
+                | StandardGate::Ry
+                | StandardGate::Rz
+                | StandardGate::Rxx
+                | StandardGate::Ryy
+                | StandardGate::Rzz
+        );
+        if global_correction {
+            let no_targets: &[Q] = &[];
+            return self.call(
+                GateTarget::Standard(StandardGate::GPhase),
+                mods,
+                &[Param::Float(PI)],
+                no_targets,
+                wire,
+            );
+        }
+        if matches!(
+            gate,
+            StandardGate::Crx | StandardGate::Cry | StandardGate::Crz
+        ) && let Some(&control) = targets.first()
+        {
+            return self.call(
+                GateTarget::Standard(StandardGate::P),
+                mods,
+                &[Param::Float(PI)],
+                &[control],
+                wire,
+            );
+        }
         Ok(())
     }
     fn param(&mut self, p: Param) -> Result<()> {
@@ -652,6 +772,27 @@ impl Export<'_> {
                 emit!(self, ")");
             }
             MathCall { func, args, .. } => {
+                if *func == MathFunc::Mod
+                    && let [value, modulus] = args.as_slice()
+                    && self.is_tau_expr(*modulus)
+                    && self.is_qasm3_angle_expr(*value, depth + 1)
+                {
+                    // QASM 3 angle arithmetic already reduces modulo 2π at
+                    // each operation. The IR `mod(..., 2π)` marker is only an
+                    // encoding of that rule and must not be emitted as a
+                    // built-in `mod` call: QASM 3 `mod` accepts only
+                    // integer/float operands.
+                    return self.expr_inner(*value, depth + 1);
+                }
+                if *func == MathFunc::Mod
+                    && let [value, _] = args.as_slice()
+                    && self.is_qasm3_angle_expr(*value, depth + 1)
+                {
+                    return Err(unsupported(
+                        node.span(),
+                        "modulo of an angle-typed gate parameter cannot be represented in OpenQASM 3",
+                    ));
+                }
                 let name = match func {
                     MathFunc::Sin => "sin",
                     MathFunc::Cos => "cos",
@@ -685,6 +826,53 @@ impl Export<'_> {
         }
         Ok(())
     }
+
+    /// Returns whether an IR gate-parameter expression would be angle-typed
+    /// when emitted into an OpenQASM 3 gate definition.
+    fn is_qasm3_angle_expr(&self, id: ExprId, depth: usize) -> bool {
+        if depth > 40 {
+            return false;
+        }
+        match &self.ir.exprs[id.index()] {
+            ExprNode::GateParam(..) => true,
+            ExprNode::Unary {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            } => self.is_qasm3_angle_expr(*operand, depth + 1),
+            ExprNode::Binary { op, lhs, rhs, .. } => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                    self.is_qasm3_angle_expr(*lhs, depth + 1)
+                        || self.is_qasm3_angle_expr(*rhs, depth + 1)
+                }
+                BinaryOp::Div => {
+                    let left = self.is_qasm3_angle_expr(*lhs, depth + 1);
+                    let right = self.is_qasm3_angle_expr(*rhs, depth + 1);
+                    left != right
+                }
+                _ => false,
+            },
+            ExprNode::MathCall {
+                func: MathFunc::Mod,
+                args,
+                ..
+            } => {
+                let [value, modulus] = args.as_slice() else {
+                    return false;
+                };
+                self.is_tau_expr(*modulus) && self.is_qasm3_angle_expr(*value, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_tau_expr(&self, id: ExprId) -> bool {
+        matches!(
+            self.ir.exprs[id.index()],
+            ExprNode::Float(x, _) if (x - TAU).abs() == 0.0
+        )
+    }
+
     fn condition(&mut self, id: ExprId) -> Result<()> {
         let p = self.ir;
         let node = &p.exprs[id.index()];
@@ -701,6 +889,19 @@ impl Export<'_> {
                 {
                     match p.vars[v.index()].ty {
                         ClassicalType::BitReg(width) => {
+                            let fits = if width <= 127 {
+                                value.to_u128().is_some_and(|n| n < (1u128 << width))
+                            } else {
+                                !value.exceeds_bit_width(width as usize)
+                            };
+                            if !fits {
+                                emit!(
+                                    self,
+                                    "{}",
+                                    if *op == BinaryOp::Eq { "false" } else { "true" }
+                                );
+                                return Ok(());
+                            }
                             emit!(
                                 self,
                                 "v{} {} ",
@@ -714,10 +915,12 @@ impl Export<'_> {
                                 "0" => "0",
                                 "1" => "1",
                                 _ => {
-                                    return Err(unsupported(
-                                        node.span(),
-                                        "integer exceeds scalar bit width",
-                                    ));
+                                    emit!(
+                                        self,
+                                        "{}",
+                                        if *op == BinaryOp::Eq { "false" } else { "true" }
+                                    );
+                                    return Ok(());
                                 }
                             };
                             emit!(
@@ -789,7 +992,7 @@ impl Export<'_> {
                     params,
                     targets,
                     ..
-                } => self.call(*target, modifiers, params, targets, |out, q| {
+                } => self.call(*target, modifiers, params, targets, &|out, q| {
                     out.read(q, ready)
                 })?,
                 Op::Reset { qubit, .. } => {

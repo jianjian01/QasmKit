@@ -140,6 +140,14 @@ impl Matrix {
         if (exp - exp.round()).abs() < 1e-12 {
             return self.pow_int(exp.round() as i64);
         }
+        if self.dim == 1 {
+            let z = self.data[0];
+            let angle = z.1.atan2(z.0) * exp;
+            return Self {
+                dim: 1,
+                data: vec![phase(angle)],
+            };
+        }
         assert_eq!(
             self.dim, 2,
             "fractional power in test evaluator supports 2x2 unitaries"
@@ -552,6 +560,32 @@ fn eval_expr(prog: &ir::IrProgram, id: ir::ExprId, args: &[f64]) -> f64 {
                 other => panic!("unsupported binary op {other:?}"),
             }
         }
+        MathCall {
+            func,
+            args: call_args,
+            ..
+        } => {
+            let values: Vec<f64> = call_args
+                .iter()
+                .map(|arg| eval_expr(prog, *arg, args))
+                .collect();
+            match func {
+                ir::MathFunc::Sin => values[0].sin(),
+                ir::MathFunc::Cos => values[0].cos(),
+                ir::MathFunc::Tan => values[0].tan(),
+                ir::MathFunc::Exp => values[0].exp(),
+                ir::MathFunc::Ln => values[0].ln(),
+                ir::MathFunc::Sqrt => values[0].sqrt(),
+                ir::MathFunc::ArcSin => values[0].asin(),
+                ir::MathFunc::ArcCos => values[0].acos(),
+                ir::MathFunc::ArcTan => values[0].atan(),
+                ir::MathFunc::Abs => values[0].abs(),
+                ir::MathFunc::Ceiling => values[0].ceil(),
+                ir::MathFunc::Floor => values[0].floor(),
+                ir::MathFunc::Mod => values[0].rem_euclid(values[1]),
+                other => panic!("unsupported math function {other:?}"),
+            }
+        }
         other => panic!("unsupported IR expr {other:?}"),
     }
 }
@@ -586,6 +620,53 @@ fn roundtrip_and_check_unitary(src: &str, version: Version, label: &str) {
     let m2 = Matrix::from_ir(&ir2);
 
     m1.assert_close(&m2, label);
+}
+
+fn matrix_of(src: &str) -> Matrix {
+    let out = analyze("angle.qasm", src);
+    let verified = out
+        .verified()
+        .unwrap_or_else(|| panic!("analysis failed: {:?}\n{src}", out.diagnostics));
+    let ir = to_ir(verified).unwrap_or_else(|e| panic!("to_ir failed: {e:?}\n{src}"));
+    Matrix::from_ir(&ir)
+}
+
+fn assert_sources_equal(left: &str, right: &str, label: &str) {
+    matrix_of(left).assert_close(&matrix_of(right), label);
+}
+
+fn assert_ir_lift_roundtrip(
+    target: GateTarget,
+    params: Vec<Param>,
+    modifiers: Vec<Modifier<QubitOperand>>,
+    target_ids: &[u32],
+    num_qubits: u32,
+) {
+    let mut b = IrBuilder::new();
+    let reg = b.add_qreg("q", num_qubits, Span::DUMMY).unwrap();
+    for index in 0..num_qubits {
+        let qubit = b.qubit(reg, index, Span::DUMMY).unwrap();
+        b.entry().reset(qubit, Span::DUMMY).unwrap();
+    }
+    let targets: Vec<_> = target_ids
+        .iter()
+        .map(|&index| QubitOperand::Static(ir::QubitId::new(index)))
+        .collect();
+    b.entry()
+        .push(Op::GateCall {
+            target,
+            modifiers,
+            params,
+            targets,
+            span: Span::DUMMY,
+        })
+        .unwrap();
+    let ir = b.build_verified(&VerifyOptions::default()).unwrap();
+    let original = Matrix::from_ir(&ir);
+    let lifted = from_ir(&ir).expect("negative constant parameters are representable");
+    let analyzed = analyze("lifted_angle.qasm", &lifted);
+    let re_ir = to_ir(analyzed.verified().unwrap()).unwrap();
+    Matrix::from_ir(&re_ir).assert_close(&original, "standard gate angle wrap");
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +771,34 @@ fn special_ir_gates_sxdg_csx_rxx_ryy_rzz_u_cu_lift_exact_unitary() {
     }
 }
 
+#[test]
+fn constant_standard_gate_angles_keep_exact_unitary_across_lift() {
+    assert_ir_lift_roundtrip(
+        GateTarget::Standard(StandardGate::Ry),
+        vec![Param::Float(-0.63)],
+        vec![Modifier::Pow(Param::Float(2.0))],
+        &[0],
+        1,
+    );
+    assert_ir_lift_roundtrip(
+        GateTarget::Standard(StandardGate::Ry),
+        vec![Param::Float(-0.63)],
+        vec![Modifier::Controls(vec![ir::Control {
+            qubit: QubitOperand::Static(ir::QubitId::new(0)),
+            value: true,
+        }])],
+        &[1],
+        2,
+    );
+    assert_ir_lift_roundtrip(
+        GateTarget::Standard(StandardGate::Crx),
+        vec![Param::Float(-0.5)],
+        vec![],
+        &[0, 1],
+        2,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. User composite gates, symbolic expressions, and modifier combinations
 // ---------------------------------------------------------------------------
@@ -718,6 +827,88 @@ inv @ ctrl @ negctrl @ pow(-1) @ ry(0.6) q[0], q[1], q[2];
 pow(1.25) @ rz(0.9) q[3];
 "#;
     roundtrip_and_check_unitary(src, Version::new(3, 1), "user_gates_and_modifiers");
+}
+
+#[test]
+fn angle_arithmetic_and_gate_arguments_reduce_modulo_one_turn() {
+    let direct = |value: &str| {
+        format!(
+            "OPENQASM 3.1;\ngate direct(a) q {{ U(a, 0.0, 0.0) q; }}\nqubit[2] q;\nreset q;\nctrl @ direct({value}) q[0], q[1];"
+        )
+    };
+    for (label, body, argument, expected) in [
+        ("product", "a * 2.0", "4.0", "1.7168146928204138"),
+        ("sum", "a + 2.0", "5.0", "0.7168146928204138"),
+        ("negation", "-a", "4.0", "2.283185307179586"),
+    ] {
+        let left = format!(
+            "OPENQASM 3.1;\ngate wrapped(a) q {{ U({body}, 0.0, 0.0) q; }}\nqubit[2] q;\nreset q;\nctrl @ wrapped({argument}) q[0], q[1];"
+        );
+        assert_sources_equal(&left, &direct(expected), label);
+    }
+
+    // Gate arguments are angles: real/integer actuals are converted before the
+    // formal parameter is used.
+    let left = "OPENQASM 3.1;
+gate leaf(a) q { U(a, 0.0, 0.0) q; }
+qubit[2] q;
+reset q;
+ctrl @ leaf(8.0) q[0], q[1];";
+    assert_sources_equal(left, &direct("1.7168146928204138"), "explicit gate actual");
+
+    // angle / angle has an unsigned-integer result. Its truncation must be
+    // preserved when the value enters a real gate argument.
+    let ratio = "OPENQASM 3.1;
+gate ratio(a, b) q { U((a / b) * 1.0, 0.0, 0.0) q; }
+qubit[2] q;
+reset q;
+ctrl @ ratio(5.0, 2.0) q[0], q[1];";
+    assert_sources_equal(ratio, &direct("2.0"), "angle division truncation");
+
+    // Standard gate parameters are angles too, including controlled gates.
+    let standard = |call: &str| {
+        format!("OPENQASM 3.1;\ninclude \"stdgates.inc\";\nqubit[2] q;\nreset q;\n{call}")
+    };
+    assert_sources_equal(
+        &standard("ctrl @ rx(2.0 * pi) q[0], q[1];"),
+        &standard("ctrl @ rx(0.0) q[0], q[1];"),
+        "standard gate argument",
+    );
+    assert_sources_equal(
+        &standard("crx(2.0 * pi) q[0], q[1];"),
+        &standard("crx(0.0) q[0], q[1];"),
+        "controlled standard gate argument",
+    );
+
+    // The real `mod` path must use the Euclidean remainder after the gate
+    // actual has been converted to an angle.
+    let modulo = "OPENQASM 3.1;
+gate modded(a) q { U(mod(sin(a), 3.0), 0.0, 0.0) q; }
+qubit[2] q;
+reset q;
+ctrl @ modded(-1.0) q[0], q[1];";
+    assert_sources_equal(
+        modulo,
+        &direct("2.1585290151921033"),
+        "Euclidean real mod during lowering",
+    );
+}
+
+#[test]
+fn angle_expression_gate_roundtrips_through_ir() {
+    let src = r#"OPENQASM 3.1;
+include "stdgates.inc";
+gate wrapped(a, b) x {
+    U(a * 2.0, 0.0, 0.0) x;
+    rz(b / 2.0) x;
+    U(mod(sin(a), 3.0), 0.0, 0.0) x;
+}
+qubit[3] q;
+reset q;
+ctrl @ wrapped(4.0, -0.7) q[0], q[1];
+ctrl @ wrapped(0.3, 1.1) q[2], q[1];
+"#;
+    roundtrip_and_check_unitary(src, Version::new(3, 1), "angle arithmetic roundtrip");
 }
 
 // ---------------------------------------------------------------------------
@@ -891,6 +1082,154 @@ cx q[0], q[1];
     let out2 = analyze("bar_phys2.qasm", &lifted);
     let ir2 = to_ir(out2.verified().unwrap()).expect("re-lower lifted physical barriers");
     assert_eq!(ir2.program().hardware_qubits, ir1.program().hardware_qubits);
+}
+
+#[test]
+fn duplicate_barrier_targets_are_removed_in_first_occurrence_order() {
+    let top = analyze(
+        "bar_dup.qasm",
+        r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+let first = q[0:1];
+reset q;
+barrier q, first, q[2], first[0];
+"#,
+    );
+    let ir = to_ir(top.verified().unwrap()).expect("duplicate barriers are valid QASM 3");
+    let entry = ir.program().entry_block().unwrap();
+    let Some(ir::Op::Barrier {
+        targets: ir::BarrierTargets::Qubits(targets),
+        ..
+    }) = entry
+        .ops
+        .iter()
+        .find(|op| matches!(op, ir::Op::Barrier { .. }))
+    else {
+        panic!("expected an explicit barrier, got {:?}", entry.ops);
+    };
+    assert_eq!(
+        targets,
+        &[
+            QubitOperand::Static(ir::QubitId::new(0)),
+            QubitOperand::Static(ir::QubitId::new(1)),
+            QubitOperand::Static(ir::QubitId::new(2)),
+        ]
+    );
+
+    let body = analyze(
+        "bar_dup_body.qasm",
+        r#"OPENQASM 3.0;
+include "stdgates.inc";
+gate g x, y { barrier x, y, x; }
+qubit[2] q;
+reset q;
+g q[0], q[1];
+"#,
+    );
+    let ir = to_ir(body.verified().unwrap()).expect("duplicate gate barriers are valid QASM 3");
+    let ir::GateDefKind::Composite { body } = &ir.gates()[0].kind else {
+        panic!("expected a composite gate");
+    };
+    let ir::GateBodyOp::Barrier {
+        targets: ir::GateBarrierTargets::Qubits(targets),
+        ..
+    } = &body[0]
+    else {
+        panic!("expected a gate-body barrier, got {body:?}");
+    };
+    assert_eq!(targets, &[ir::GateQubitId::new(0), ir::GateQubitId::new(1)]);
+}
+
+#[test]
+fn constant_bit_conditions_and_wide_zero_initializers_lower() {
+    let zeros = "0".repeat(128);
+    let src = format!(
+        r#"OPENQASM 3.1;
+include "stdgates.inc";
+const bit[128] zeros_bits = "{zeros}";
+bit[130] c = zeros_bits ++ "00";
+const bit on = 1;
+const bit off = 0;
+qubit q;
+reset q;
+if (on) {{ x q; }}
+if (off) {{ reset q; }} else {{ h q; }}
+if (c == 0) {{ reset q; }}
+"#
+    );
+    let out = analyze("const_bits.qasm", &src);
+    let ir = to_ir(out.verified().unwrap())
+        .unwrap_or_else(|e| panic!("wide zero initializer or const bit condition failed: {e:?}"));
+    let entry = ir.program().entry_block().unwrap();
+    assert_eq!(
+        entry
+            .ops
+            .iter()
+            .filter(|op| matches!(op, ir::Op::If { .. }))
+            .count(),
+        1,
+        "the const bit conditions must fold, leaving only `if (c == 0)`"
+    );
+    assert!(entry.ops.iter().any(|op| matches!(
+        op,
+        ir::Op::GateCall {
+            target: ir::GateTarget::Standard(ir::StandardGate::X),
+            ..
+        }
+    )));
+    assert!(entry.ops.iter().any(|op| matches!(
+        op,
+        ir::Op::GateCall {
+            target: ir::GateTarget::Standard(ir::StandardGate::H),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn out_of_range_register_comparisons_lift_as_constant_conditions() {
+    let s = Span::DUMMY;
+    let mut p = ir::IrProgram {
+        num_qubits: 0,
+        vars: vec![ir::ClassicalVar {
+            name: "c".into(),
+            ty: ir::ClassicalType::BitReg(2),
+            scope: ir::VarScope::Global,
+            io: ir::IoKind::Local,
+            is_const: false,
+            init: None,
+            span: s,
+        }],
+        exprs: vec![
+            ir::ExprNode::Var(ir::VarId::new(0), s),
+            ir::ExprNode::UnsignedInt(qasmkit_common::UnsignedInt::from(5u64), s),
+            ir::ExprNode::Binary {
+                op: ir::BinaryOp::Eq,
+                lhs: ir::ExprId::new(0),
+                rhs: ir::ExprId::new(1),
+                span: s,
+            },
+        ],
+        ..Default::default()
+    };
+    p.blocks[0].ops.push(ir::Op::If {
+        condition: ir::ExprId::new(2),
+        then_block: ir::BlockId::new(1),
+        else_block: None,
+        span: s,
+    });
+    p.blocks.push(ir::Block::default());
+    let verified = p.verify(&ir::VerifyOptions::default()).unwrap();
+    let lifted = from_ir(&verified).expect("an out-of-range equality is a constant false");
+    assert!(lifted.contains("if (false)"), "{lifted}");
+    let out = analyze("out_of_range.qasm", &lifted);
+    let re_ir = to_ir(out.verified().unwrap())
+        .unwrap_or_else(|e| panic!("constant condition failed to lower: {e:?}"));
+    assert!(
+        re_ir.program().entry_block().unwrap().ops.is_empty(),
+        "the constant false branch must fold away"
+    );
 }
 
 // ---------------------------------------------------------------------------

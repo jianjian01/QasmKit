@@ -91,12 +91,18 @@ impl<'a> Lower<'a> {
                         ir::GateBarrierTargets::AllParams
                     } else {
                         let mut qs = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
                         for &arg in args {
                             let v = self.view(arg)?;
                             self.spend(v.len(), s)?;
                             qs.try_reserve(v.len()).map_err(|_| limit(s))?;
                             for i in 0..v.len() {
-                                qs.push(self.formal_qubit(place(v, i, s)?, s)?);
+                                let qubit = self.formal_qubit(place(v, i, s)?, s)?;
+                                if !seen.contains(&qubit) {
+                                    seen.try_reserve(1).map_err(|_| limit(s))?;
+                                    seen.insert(qubit);
+                                    qs.push(qubit);
+                                }
                             }
                         }
                         ir::GateBarrierTargets::Qubits(qs)
@@ -198,11 +204,13 @@ impl<'a> Lower<'a> {
             rhs: l1,
             span: s,
         })?;
+        let sum = self.angle_mod(sum, s)?;
         let neg = self.expr(ExprNode::Unary {
             op: ir::UnaryOp::Neg,
             operand: sum,
             span: s,
         })?;
+        let neg = self.angle_mod(neg, s)?;
         let two = self.expr(ExprNode::Float(2.0, s))?;
         let phase = self.expr(ExprNode::Binary {
             op: ir::BinaryOp::Div,
@@ -210,6 +218,7 @@ impl<'a> Lower<'a> {
             rhs: two,
             span: s,
         })?;
+        let phase = self.angle_mod(phase, s)?;
         let p2 = self.expr(ExprNode::GateParam(p, s))?;
         let l2 = self.expr(ExprNode::GateParam(l, s))?;
         let ops = vec![
@@ -257,11 +266,13 @@ impl<'a> Lower<'a> {
             rhs: l1,
             span: s,
         })?;
+        let sum = self.angle_mod(sum, s)?;
         let neg = self.expr(ExprNode::Unary {
             op: ir::UnaryOp::Neg,
             operand: sum,
             span: s,
         })?;
+        let neg = self.angle_mod(neg, s)?;
         let two = self.expr(ExprNode::Float(2.0, s))?;
         let phase = self.expr(ExprNode::Binary {
             op: ir::BinaryOp::Div,
@@ -269,6 +280,7 @@ impl<'a> Lower<'a> {
             rhs: two,
             span: s,
         })?;
+        let phase = self.angle_mod(phase, s)?;
         let t2 = self.expr(ExprNode::GateParam(t, s))?;
         let p2 = self.expr(ExprNode::GateParam(p, s))?;
         let l2 = self.expr(ExprNode::GateParam(l, s))?;
@@ -327,6 +339,7 @@ impl<'a> Lower<'a> {
             rhs: half_t,
             span: s,
         })?;
+        let g_adj = self.angle_mod(g_adj, s)?;
         let t2 = self.expr(ExprNode::GateParam(t, s))?;
         let p2 = self.expr(ExprNode::GateParam(p, s))?;
         let l2 = self.expr(ExprNode::GateParam(l, s))?;
@@ -361,8 +374,19 @@ impl<'a> Lower<'a> {
         };
         let is_param0 = |eid: ir::ExprId| {
             matches!(
-                self.ir.exprs[eid.index()],
+                self.ir.exprs[self.strip_angle_mod(eid).index()],
                 ExprNode::GateParam(p, _) if p.index() == 0
+            )
+        };
+        let is_neg_param0 = |eid: ir::ExprId| {
+            let eid = self.strip_angle_mod(eid);
+            matches!(
+                &self.ir.exprs[eid.index()],
+                ExprNode::Unary {
+                    op: ir::UnaryOp::Neg,
+                    operand,
+                    ..
+                } if is_param0(*operand)
             )
         };
         let is_const_f64 = |eid: ir::ExprId, target: f64| match self.ir.exprs[eid.index()] {
@@ -370,7 +394,8 @@ impl<'a> Lower<'a> {
             ExprNode::Int(n, _) => (n as f64 - target).abs() == 0.0,
             _ => false,
         };
-        match self.ir.exprs[id.index()] {
+        let id = self.strip_angle_mod(id);
+        match &self.ir.exprs[id.index()] {
             // (-a0) / 2.0
             ExprNode::Binary {
                 op: ir::BinaryOp::Div,
@@ -378,11 +403,8 @@ impl<'a> Lower<'a> {
                 rhs,
                 ..
             } => {
-                let neg_p0 = matches!(
-                    self.ir.exprs[lhs.index()],
-                    ExprNode::Unary { op: ir::UnaryOp::Neg, operand, .. } if is_param0(operand)
-                );
-                (neg_p0 && is_const_f64(rhs, 2.0)) || (is_param0(lhs) && is_const_f64(rhs, -2.0))
+                (is_neg_param0(*lhs) && is_const_f64(*rhs, 2.0))
+                    || (is_param0(*lhs) && is_const_f64(*rhs, -2.0))
             }
             // -(a0 / 2.0)
             ExprNode::Unary {
@@ -390,11 +412,37 @@ impl<'a> Lower<'a> {
                 operand,
                 ..
             } => matches!(
-                self.ir.exprs[operand.index()],
+                &self.ir.exprs[self.strip_angle_mod(*operand).index()],
                 ExprNode::Binary { op: ir::BinaryOp::Div, lhs, rhs, .. }
-                    if is_param0(lhs) && is_const_f64(rhs, 2.0)
+                    if is_param0(*lhs) && is_const_f64(*rhs, 2.0)
             ),
             _ => false,
+        }
+    }
+
+    /// Removes `mod(expr, 2π)` wrappers introduced by angle lowering so
+    /// canonical helper-gate shapes remain recognizable.
+    fn strip_angle_mod(&self, mut id: ir::ExprId) -> ir::ExprId {
+        loop {
+            let ExprNode::MathCall {
+                func: ir::MathFunc::Mod,
+                args,
+                ..
+            } = &self.ir.exprs[id.index()]
+            else {
+                return id;
+            };
+            let [value, modulus] = args.as_slice() else {
+                return id;
+            };
+            let modulus_is_tau = matches!(
+                self.ir.exprs[modulus.index()],
+                ExprNode::Float(x, _) if (x - std::f64::consts::TAU).abs() == 0.0
+            );
+            if !modulus_is_tau {
+                return id;
+            }
+            id = *value;
         }
     }
 
@@ -437,7 +485,7 @@ impl<'a> Lower<'a> {
         }
         p1.iter().enumerate().all(|(idx, param)| match param {
             Param::Expr(eid) => matches!(
-                self.ir.exprs[eid.index()],
+                self.ir.exprs[self.strip_angle_mod(*eid).index()],
                 ExprNode::GateParam(p, _) if p.index() == idx
             ),
             _ => false,
@@ -698,7 +746,13 @@ impl<'a> Lower<'a> {
             && let Some(x) = const_f64(val)
         {
             return if x.is_finite() {
-                Ok(Param::Float(x))
+                // Gate parameters are angles. Compile-time real/integer
+                // arguments therefore convert modulo 2π before reaching IR.
+                Ok(Param::Float(if matches!(val, Value::Angle { .. }) {
+                    x
+                } else {
+                    normalize_angle(x)
+                }))
             } else {
                 Err(unsupported(s, "non-finite gate parameter"))
             };
@@ -709,7 +763,17 @@ impl<'a> Lower<'a> {
                 "runtime gate parameter or power exponent is not supported in IR",
             ));
         }
-        Ok(Param::Expr(self.lower_angle_expr(id, 0)?))
+        let expression = self.lower_angle_expr(id, 0)?;
+        // Angle-typed expressions have already been reduced by lower_angle_expr
+        // (or are already-normalized formal parameters). Real/integer results
+        // still convert to an angle at the gate-call boundary.
+        Ok(Param::Expr(
+            if matches!(self.value(id), Some(Value::Angle { .. })) {
+                expression
+            } else {
+                self.angle_mod(expression, s)?
+            },
+        ))
     }
 
     fn lower_angle_expr(&mut self, id: ExprId, depth: usize) -> Result<ir::ExprId> {
@@ -744,11 +808,16 @@ impl<'a> Lower<'a> {
             },
             Expr::Unary { op, value } if op == "-" => {
                 let operand = self.lower_angle_expr(*value, depth + 1)?;
-                self.expr(ExprNode::Unary {
+                let expression = self.expr(ExprNode::Unary {
                     op: ir::UnaryOp::Neg,
                     operand,
                     span: s,
-                })
+                })?;
+                if matches!(self.value(id), Some(Value::Angle { .. })) {
+                    self.angle_mod(expression, s)
+                } else {
+                    Ok(expression)
+                }
             }
             Expr::Binary { op, left, right } => {
                 let ir_op = match op.as_str() {
@@ -761,12 +830,26 @@ impl<'a> Lower<'a> {
                 };
                 let lhs = self.lower_angle_expr(*left, depth + 1)?;
                 let rhs = self.lower_angle_expr(*right, depth + 1)?;
-                self.expr(ExprNode::Binary {
+                let expression = self.expr(ExprNode::Binary {
                     op: ir_op,
                     lhs,
                     rhs,
                     span: s,
-                })
+                })?;
+                // `angle / angle` is an unsigned-integer quotient; mirror its
+                // truncation even though the IR expression is real-valued.
+                if op == "/" && matches!(self.value(id), Some(Value::UInt(_))) {
+                    return self.expr(ExprNode::MathCall {
+                        func: ir::MathFunc::Floor,
+                        args: vec![expression],
+                        span: s,
+                    });
+                }
+                if matches!(self.value(id), Some(Value::Angle { .. })) {
+                    self.angle_mod(expression, s)
+                } else {
+                    Ok(expression)
+                }
             }
             Expr::Call { name, args } => {
                 let func = match name.text.as_str() {
@@ -797,6 +880,17 @@ impl<'a> Lower<'a> {
             _ => Err(unsupported(s, "unsupported expression in gate angle")),
         }
     }
+
+    /// Wraps an expression in `mod(expr, 2π)`, matching the angle type rules
+    /// for gate parameters and arithmetic results.
+    fn angle_mod(&mut self, expression: ir::ExprId, s: Span) -> Result<ir::ExprId> {
+        let tau = self.expr(ExprNode::Float(std::f64::consts::TAU, s))?;
+        self.expr(ExprNode::MathCall {
+            func: ir::MathFunc::Mod,
+            args: vec![expression, tau],
+            span: s,
+        })
+    }
 }
 
 fn const_f64(val: Value) -> Option<f64> {
@@ -818,4 +912,8 @@ fn const_f64(val: Value) -> Option<f64> {
         Value::Angle { value: Some(x), .. } => Some(x),
         _ => None,
     }
+}
+
+fn normalize_angle(x: f64) -> f64 {
+    x.rem_euclid(std::f64::consts::TAU) % std::f64::consts::TAU
 }

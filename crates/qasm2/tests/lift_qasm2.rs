@@ -233,6 +233,52 @@ fn wide_unsigned_condition_and_zero_length_if_round_trip() {
 }
 
 #[test]
+fn zero_width_qregs_survive_round_trip_in_declaration_order() {
+    let src = "OPENQASM 2.0;\nqreg z0[0];\nqreg z1[0];\nqreg q[1];\nqreg z2[0];\ncreg c[1];\nmeasure q[0] -> c[0];\n";
+    let analyzed = q::analyze("in.qasm", src).into_verified().unwrap();
+    let ir1 = to_ir(&analyzed, &ToIrOptions::default()).unwrap();
+    let lifted = from_ir(&ir1, &FromIrOptions::default()).unwrap();
+    let emitted = q::emit(&lifted.into_program()).unwrap();
+    let re_analyzed = q::analyze("out.qasm", &emitted).into_verified().unwrap();
+    let ir2 = to_ir(&re_analyzed, &ToIrOptions::default()).unwrap();
+    let positions: Vec<_> = ["qreg z0[0];", "qreg z1[0];", "qreg q[1];", "qreg z2[0];"]
+        .iter()
+        .map(|decl| {
+            emitted
+                .find(decl)
+                .expect("zero-width declaration was dropped")
+        })
+        .collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{emitted}");
+    assert_eq!(ir1.qregs().len(), 4);
+    assert_eq!(ir2.qregs().len(), 4);
+    assert_eq!(
+        ir2.qregs()
+            .iter()
+            .map(|r| (r.name.as_str(), r.offset, r.len))
+            .collect::<Vec<_>>(),
+        [("z0", 0, 0), ("z1", 0, 0), ("q", 0, 1), ("z2", 1, 0)]
+    );
+}
+
+#[test]
+fn a_program_with_only_a_zero_width_qreg_is_emitted() {
+    let analyzed = q::analyze("in.qasm", "OPENQASM 2.0;\nqreg z[0];\n")
+        .into_verified()
+        .unwrap();
+    let ir1 = to_ir(&analyzed, &ToIrOptions::default()).unwrap();
+    let lifted = from_ir(&ir1, &FromIrOptions::default()).unwrap();
+    let emitted = q::emit(&lifted.into_program()).unwrap();
+    let re_analyzed = q::analyze("out.qasm", &emitted).into_verified().unwrap();
+    let ir2 = to_ir(&re_analyzed, &ToIrOptions::default()).unwrap();
+    assert!(emitted.contains("qreg z[0];"), "{emitted}");
+    assert_eq!(ir1.num_qubits(), 0);
+    assert_eq!(ir1.qregs().len(), 1);
+    assert_eq!(ir2.qregs().len(), 1);
+    assert_eq!(ir2.qregs()[0].len, 0);
+}
+
+#[test]
 fn out_of_order_gate_defs_are_topologically_sorted_for_declare_before_use() {
     let mut b = IrBuilder::new();
     let qreg = b.add_qreg("q", 1, S).unwrap();

@@ -49,6 +49,9 @@ fn integer_errors_are_reported_at_the_operator_even_in_inspection_mode() {
         (Mul, i64::MIN, 2),
         (Pow, 2, 63),
         (Pow, 2, -1),
+        (Shl, 1, 63),
+        (Shl, i64::MAX, 1),
+        (Shl, i64::MIN, 1),
         (Shr, 1, 64),
     ] {
         let p = angle(vec![binary(op), ExprNode::Int(a, S), ExprNode::Int(b, S)]);
@@ -59,6 +62,68 @@ fn integer_errors_are_reported_at_the_operator_even_in_inspection_mode() {
             assert_eq!((errors[0].code, errors[0].span), ("IR017", AT));
         }
     }
+}
+
+#[test]
+fn left_shift_rejects_overflow_but_accepts_exact_i64_results() {
+    for (a, b) in [(0, 63), (1, 62), (-1, 63), (i64::MAX, 0)] {
+        let p = angle(vec![
+            binary(BinaryOp::Shl),
+            ExprNode::Int(a, S),
+            ExprNode::Int(b, S),
+        ]);
+        p.verify(&VerifyOptions::default()).unwrap();
+    }
+    for (a, b) in [(1, 63), (-1, 64), (i64::MAX, 1), (i64::MIN, 1)] {
+        let p = angle(vec![
+            binary(BinaryOp::Shl),
+            ExprNode::Int(a, S),
+            ExprNode::Int(b, S),
+        ]);
+        let errors = p.validate(&VerifyOptions::default()).unwrap_err();
+        assert_eq!((errors[0].code, errors[0].span), ("IR017", AT));
+    }
+}
+
+#[test]
+fn real_mod_uses_euclidean_remainder() {
+    let mod_node = ExprNode::MathCall {
+        func: MathFunc::Mod,
+        args: vec![ExprId::new(1), ExprId::new(2)],
+        span: AT,
+    };
+    let negative = ExprNode::Float(-0.841_470_984_807_896_5, S);
+    let three = ExprNode::Float(3.0, S);
+    let folded = mod_node
+        .fold_numeric(&[Some(&negative), Some(&three)])
+        .unwrap()
+        .unwrap();
+    let ExprNode::Float(value, at) = folded else {
+        panic!("expected folded float, got {folded:?}");
+    };
+    assert_eq!(at, AT);
+    assert!((value - 2.158_529_015_192_103_3).abs() < 1e-15);
+
+    // Integer mod keeps the truncating remainder specified by the frontends.
+    let integer = ExprNode::MathCall {
+        func: MathFunc::Mod,
+        args: vec![ExprId::new(1), ExprId::new(2)],
+        span: AT,
+    };
+    let neg = ExprNode::Int(-7, S);
+    let two = ExprNode::Int(3, S);
+    assert_eq!(
+        integer.fold_numeric(&[Some(&neg), Some(&two)]).unwrap(),
+        Some(ExprNode::Int(-1, AT))
+    );
+
+    // A zero divisor is still a closed-arithmetic error.
+    let zero = ExprNode::Float(0.0, S);
+    assert!(
+        mod_node
+            .fold_numeric(&[Some(&negative), Some(&zero)])
+            .is_err()
+    );
 }
 
 #[test]

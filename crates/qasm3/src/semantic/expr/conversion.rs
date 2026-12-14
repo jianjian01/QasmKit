@@ -313,6 +313,12 @@ pub(in super::super) fn convert(target: Value, source: Value, explicit: bool) ->
         (Bits { width, scalar }, v) => {
             let n = match v {
                 Bool(n) if width == 1 && (explicit || scalar) => n.map(u128::from),
+                Int(n) if width == 1 && scalar && !explicit => match n {
+                    Some(0) => Some(0),
+                    Some(1) => Some(1),
+                    None => None,
+                    Some(_) => return Err("scalar bit conversion requires 0 or 1"),
+                },
                 Int(n) if explicit => {
                     if let SizedInt { width: w, .. } = source
                         && w != width

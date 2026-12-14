@@ -9,23 +9,10 @@ impl<'a> Lower<'a> {
         init_id: ExprId,
         s: Span,
     ) -> Result<()> {
-        let Some(val) = self.value(init_id) else {
+        if self.value(init_id).is_none() {
             return Err(unsupported(s, "non-constant classical bit initializer"));
-        };
-        let unwrapped = self.unwrap_paren(init_id);
-        let is_zero = matches!(
-            val,
-            Value::Int(Some(0))
-                | Value::UInt(Some(0))
-                | Value::Bool(Some(false))
-                | Value::SizedInt { value: Some(0), .. }
-                | Value::BitString { value: 0, .. }
-        ) || (matches!(val, Value::Bits { .. })
-            && self
-                .source
-                .wide_bitstring(self.instance, unwrapped)
-                .is_some_and(UnsignedInt::is_zero));
-        if !is_zero {
+        }
+        if !self.is_zero_bit_initializer(init_id, 0) {
             return Err(unsupported(
                 s,
                 "non-zero classical bit initializer is not supported in IR",
@@ -42,6 +29,36 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn is_zero_bit_initializer(&self, id: ExprId, depth: usize) -> bool {
+        if depth > 48 {
+            return false;
+        }
+        let unwrapped = self.unwrap_paren(id);
+        if let Some(val) = self.value(unwrapped)
+            && (matches!(
+                val,
+                Value::Int(Some(0))
+                    | Value::UInt(Some(0))
+                    | Value::Bool(Some(false))
+                    | Value::SizedInt { value: Some(0), .. }
+                    | Value::BitString { value: 0, .. }
+            ) || matches!(val, Value::Bits { .. })
+                && self
+                    .source
+                    .wide_bitstring(self.instance, unwrapped)
+                    .is_some_and(UnsignedInt::is_zero))
+        {
+            return true;
+        }
+        match &self.program().exprs[unwrapped.0].kind {
+            Expr::Binary { op, left, right } if op == "++" => {
+                self.is_zero_bit_initializer(*left, depth + 1)
+                    && self.is_zero_bit_initializer(*right, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn branch(
         &mut self,
         cond_id: ExprId,
@@ -51,6 +68,13 @@ impl<'a> Lower<'a> {
         depth: usize,
         s: Span,
     ) -> Result<()> {
+        if let Some(truth) = self.value(cond_id).and_then(const_condition_value) {
+            let selected = if truth { Some(then_block) } else { else_block };
+            if let Some(selected) = selected {
+                self.body(selected, block, depth + 1)?;
+            }
+            return Ok(());
+        }
         if self.ops == 0 {
             return Err(Diagnostic::error("lowered instruction limit exceeded")
                 .with_code("Q3R001")
@@ -313,5 +337,17 @@ impl<'a> Lower<'a> {
                 "condition cannot be lowered to executable IR equality",
             )),
         }
+    }
+}
+
+fn const_condition_value(value: Value) -> Option<bool> {
+    match value {
+        Value::Bool(Some(value)) => Some(value),
+        Value::BitString {
+            width: 1,
+            scalar: true,
+            value,
+        } => Some(value != 0),
+        _ => None,
     }
 }

@@ -79,6 +79,13 @@ fn copy(text: &str, span: Span) -> Result<String> {
     Ok(out)
 }
 
+fn verify_options(options: &LowerOptions) -> ir::VerifyOptions {
+    let mut verify = ir::VerifyOptions::default();
+    verify.max_work = options.max_work;
+    verify.max_ops = options.max_ops;
+    verify
+}
+
 /// Convert a verified program to [`ir::VerifiedIr`], requiring explicit qubit initialization.
 ///
 /// # Errors
@@ -242,14 +249,13 @@ pub fn to_ir_with_options(
     if let Some(f) = l.facts.iter().find(|f| !f.ready) {
         return Err(uninit(exit, f.span));
     }
-    let mut verify_opts = ir::VerifyOptions::default();
-    verify_opts.max_work = options.max_work;
-    l.ir.into_verified(&verify_opts).map_err(|(_, errors)| {
-        errors
-            .first()
-            .map(ir::IrError::to_diagnostic)
-            .unwrap_or_else(|| limit(end))
-    })
+    l.ir.into_verified(&verify_options(options))
+        .map_err(|(_, errors)| {
+            errors
+                .first()
+                .map(ir::IrError::to_diagnostic)
+                .unwrap_or_else(|| limit(end))
+        })
 }
 
 #[derive(Default)]
@@ -569,15 +575,20 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     let mut qs = Vec::new();
+                    let mut seen = HashSet::new();
                     for &arg in args {
                         let v = self.view(arg)?;
                         self.spend(v.len(), s)?;
                         qs.try_reserve(v.len()).map_err(|_| limit(s))?;
                         for i in 0..v.len() {
                             let (l, j) = self.location(place(v, i, s)?, s)?;
-                            qs.push(ir::QubitOperand::Static(ir::QubitId::new(
-                                l.index + j as u32,
-                            )));
+                            let operand =
+                                ir::QubitOperand::Static(ir::QubitId::new(l.index + j as u32));
+                            if !seen.contains(&operand) {
+                                seen.try_reserve(1).map_err(|_| limit(s))?;
+                                seen.insert(operand);
+                                qs.push(operand);
+                            }
                         }
                     }
                     ir::BarrierTargets::Qubits(qs)
@@ -603,4 +614,21 @@ impl<'a> Lower<'a> {
 }
 fn place(v: &View, i: usize, s: Span) -> Result<Place> {
     v.get(i).ok_or_else(|| unsupported(s, "invalid selection"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowering_budgets_reach_final_ir_verification() {
+        let options = LowerOptions {
+            max_work: 1234,
+            max_ops: 2_000_000,
+            ..LowerOptions::default()
+        };
+        let verify = verify_options(&options);
+        assert_eq!(verify.max_work, 1234);
+        assert_eq!(verify.max_ops, 2_000_000);
+    }
 }

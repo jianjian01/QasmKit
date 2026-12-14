@@ -57,8 +57,15 @@ impl<'a> Number<'a> {
                     UInt(n) => u32::try_from(n).ok()?,
                     _ => return None,
                 };
+                if count >= 64 {
+                    return None;
+                }
                 Int(if op == Shl {
-                    x.checked_shl(count)?
+                    // `i64::checked_shl` only validates the shift count. Use
+                    // the wider type to reject values that lose significant
+                    // bits instead of silently wrapping.
+                    let shifted = i128::from(x).checked_shl(count)?;
+                    i64::try_from(shifted).ok()?
                 } else {
                     x.checked_shr(count)?
                 })
@@ -202,7 +209,18 @@ pub(super) fn fold<'a>(
                 ..
             },
             [Some(x), Some(y)],
-        ) => x.binary(BinaryOp::Rem, *y, allow),
+        ) => {
+            // `mod` follows Euclidean remainder for real operands, matching
+            // the OpenQASM 3 frontend. Keep integer `%` truncating.
+            if matches!(x, Real(_)) || matches!(y, Real(_)) {
+                match (x.real(allow), y.real(allow)) {
+                    (Some(left), Some(right)) if right != 0.0 => Some(Real(left.rem_euclid(right))),
+                    _ => None,
+                }
+            } else {
+                x.binary(BinaryOp::Rem, *y, allow)
+            }
+        }
         (ExprNode::MathCall { func, .. }, [Some(x)]) => x.math(*func, allow),
         (_, []) => {
             let Some(value) = Number::literal(node) else {

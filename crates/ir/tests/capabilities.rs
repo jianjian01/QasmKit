@@ -145,6 +145,15 @@ fn register_test_with_nested_measurement_is_feedback() {
         C::MEASURE | C::MID_CIRCUIT_MEASURE | C::ELSE_OR_SWITCH
     );
     assert_eq!(caps.profile(), IrProfile::DynamicFeedback);
+    if let ExprNode::Binary { lhs, rhs, .. } = &mut p.exprs[2] {
+        core::mem::swap(lhs, rhs);
+    }
+    let reversed = flags(&p);
+    assert_eq!(
+        reversed,
+        C::MEASURE | C::MID_CIRCUIT_MEASURE | C::ELSE_OR_SWITCH
+    );
+    assert_eq!(reversed.profile(), IrProfile::DynamicFeedback);
     p.exprs[2] = ExprNode::Bool(true, S);
     p.exprs.drain(0..2);
     if let Op::If { condition, .. } = &mut p.blocks[0].ops[0] {

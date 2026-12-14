@@ -632,7 +632,7 @@ impl Inliner<'_> {
                                 )
                             {
                                 folded = Some(EvalVal::Float(self.check_finite_real(
-                                    a % b,
+                                    a.rem_euclid(b),
                                     call_span,
                                     def_span,
                                 )?));

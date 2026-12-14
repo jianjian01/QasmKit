@@ -360,12 +360,20 @@ int i = b;
 float f = 2.0;
 int j = f;
 const bit cb = true;
+const bit cb_zero = 0;
+const bit cb_one = 1;
 def take_bit(bit x) -> bit { return true; }
 bit r = take_bit(true);
 array[bit, 2] arr = {true, false};
 "#,
     );
     assert!(out.verified().is_some(), "{:?}", out.diagnostics);
+
+    let bad = analyze("bad_bit.qasm", "OPENQASM 3.1;\nconst bit cb = 2;");
+    assert!(
+        bad.failed(),
+        "a scalar bit only accepts the integer literals 0 and 1"
+    );
 }
 
 #[test]

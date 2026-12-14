@@ -75,6 +75,63 @@ fn real_formal_promotes_the_result_of_integer_arithmetic() {
 }
 
 #[test]
+fn real_mod_uses_euclidean_remainder_during_inlining() {
+    let mut b = IrBuilder::new();
+    b.add_qreg("q", 1, CALL).unwrap();
+    let param = b
+        .expr(ExprNode::GateParam(GateParamId::new(0), DEF))
+        .unwrap();
+    let sin = b
+        .expr(ExprNode::MathCall {
+            func: MathFunc::Sin,
+            args: vec![param],
+            span: DEF,
+        })
+        .unwrap();
+    let three = b.expr(ExprNode::Float(3.0, DEF)).unwrap();
+    let modulo = b
+        .expr(ExprNode::MathCall {
+            func: MathFunc::Mod,
+            args: vec![sin, three],
+            span: DEF,
+        })
+        .unwrap();
+    let gate = b
+        .define_composite(
+            "modulo",
+            vec!["a".into()],
+            vec!["x".into()],
+            vec![GateBodyOp::GateCall {
+                target: GateTarget::Standard(StandardGate::Rx),
+                params: vec![Param::Expr(modulo)],
+                modifiers: vec![],
+                targets: vec![GateQubitId::new(0)],
+                span: DEF,
+            }],
+            DEF,
+        )
+        .unwrap();
+    b.entry()
+        .push(Op::GateCall {
+            target: GateTarget::User(gate),
+            params: vec![Param::Float(-1.0)],
+            modifiers: vec![],
+            targets: vec![QubitOperand::Static(QubitId::new(0))],
+            span: CALL,
+        })
+        .unwrap();
+    let ir = b.build_verified(&VerifyOptions::default()).unwrap();
+    let out = inline_gates(&ir, &InlineOptions::default()).unwrap();
+    let Param::Float(value) = out.program().entry_block().unwrap().ops[0].parameters()[0] else {
+        panic!("expected a folded real parameter");
+    };
+    assert!(
+        (value - 2.158_529_015_192_103_3).abs() < 1e-15,
+        "unexpected parameter {value}"
+    );
+}
+
+#[test]
 fn wide_integer_copy_charges_digits_at_each_transfer() {
     let mut b = IrBuilder::new();
     let wide = UnsignedInt::from_decimal_str(&"9".repeat(4096)).unwrap();

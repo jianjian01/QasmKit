@@ -75,6 +75,8 @@ QASM 2 源码
 
 `CustomBuiltin` 与源码 `opaque` 在 IR 中统一为不透明门；IR 不保留前者由配置注入的来源身份。自定义内建门的形参会合成为 `p0...`、`q0...`。
 
+零宽 `qreg` 仍表示为 `QubitReg { len: 0 }`，`from_ir` 会按原声明顺序输出 `qreg name[0];`，不会静默丢弃；零宽寄存器不覆盖任何量子位。
+
 转换结束后会调用 IR 全量校验，成功才发布 `VerifiedIr`。寄存器宽度、累计位池或表句柄超出 IR 的 `u32` 表示范围时返回 `RepresentationOverflow`。资源、分配和数值失败均不会返回部分 IR。
 
 ### 广播只求值一次条件
@@ -233,6 +235,8 @@ assert!(stats.standard_gate_counts.contains(&(StandardGate::H, 1)));
 - Spec 与 Legacy 的 `cu3` 定义不同，识别会分别处理受控相对相位。
 - Legacy `rxx` 在 `SpecSu2` 下保留固定相位修正，因此识别成功后，默认无损导出仍可能因该相位而失败。
 
+在默认 `UGateConvention::Qiskit` 且启用 `VerifiedQelib1` 时，识别产生的全局相位修正无法被 QASM 2 无损抵消，以下常见门会在 `from_ir` 返回 `UnrepresentableGlobalPhase`：Spec 库的 `rz`、`ch`，以及 QiskitLegacy 库的 `rz`、`sx`、`sxdg`、`ch`、`rxx`、`rzz`。无损导出需改用 `SpecSu2`（对适用门）、关闭识别，或明确开启 `FromIrOptions::drop_uncontrolled_gphase` 并接受记录下来的相位损失。
+
 标准库选择、覆盖顺序和自定义 resolver 见 [Include 机制与内置标准库](./includes-and-stdlib.md)。
 
 ---
@@ -261,6 +265,8 @@ assert!(stats.standard_gate_counts.contains(&(StandardGate::H, 1)));
 - 无法安全回折或拆分的多操作条件。
 
 带修饰符的电路可先尝试 [`inline_gates`](../ir.md#8-门内联与目标基集分解) 的严格基集模式；只有成功消去全部修饰符并满足上述子集后才能导出。opaque 门没有内部分解，严格基集也只能按配置保留裸调用。
+
+零宽 `qreg` 虽不覆盖量子位，仍属于上述声明并会被保留。导出器同时会检查零宽声明与有宽度寄存器之间的覆盖关系和全局偏移，避免重排声明造成位索引变化。
 
 ### 标准门定义合成
 
@@ -316,6 +322,8 @@ IR 另外区分 `Int`、`UnsignedInt` 和实数表达式。`from_ir` 先折叠�
 剩余符号角度表达式支持一元负号、`+`、`-`、`*`、`/`、`^`、`sin/cos/tan/exp/ln/sqrt` 和门形参。其他运行期表达式返回 `UnsupportedFeature`。
 
 `from_ir` 没有非有限输出放宽开关。即使输入 IR 使用 `VerifyOptions::allow_non_finite_const = true` 通过检查，导出仍返回 `NonFiniteConstant`。
+
+门体内的闭合实数表达式在下沉和 IR 验证阶段可以延迟求值，因此 `to_ir` 成功不保证门体常量全部有限；真正的有限性检查会推迟到门被绑定、内联或导出时。下游消费者不能把 `VerifiedIr` 的默认验证通过等同于所有门体表达式都已是有限值。
 
 ---
 
