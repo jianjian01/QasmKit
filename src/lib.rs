@@ -133,3 +133,8 @@ pub use qasmkit_ir as ir;
 pub use qasmkit_qasm2 as qasm2;
 /// OpenQASM 3.0 and 3.1 frontend with circuit-subset IR conversion.
 pub use qasmkit_qasm3 as qasm3;
+
+mod workflow;
+pub use workflow::{
+    WorkflowError, detect_version, normalize, qasm2_to_qasm3, qasm3_to_qasm2, to_ir,
+};

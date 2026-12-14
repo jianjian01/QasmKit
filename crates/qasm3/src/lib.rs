@@ -80,3 +80,96 @@ pub mod emit;
 pub use emit::{
     EmitError, EmitOptions, emit, emit_program, emit_program_with_options, emit_resolved,
 };
+
+/// Convenience wrapper around [`analyze`] using `"<input>"` as the source name.
+pub fn analyze_str(source: &str) -> FullAnalyzeOutput {
+    analyze("<input>", source)
+}
+
+/// Error returned by [`compile_to_ir`] and [`compile_to_ir_with`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CompileError {
+    /// Front-end lexing, parsing, include expansion, or semantic analysis failed.
+    Analysis(Box<FullAnalyzeOutput>),
+    /// Lowering the verified program into IR failed.
+    Lower(qasmkit_common::Diagnostic),
+}
+
+impl CompileError {
+    /// Returns diagnostics collected from the failing stage.
+    pub fn diagnostics(&self) -> Vec<qasmkit_common::Diagnostic> {
+        match self {
+            Self::Analysis(output) => output.diagnostics.clone(),
+            Self::Lower(diag) => vec![diag.clone()],
+        }
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Analysis(output) => {
+                write!(
+                    f,
+                    "OpenQASM 3 analysis failed ({} diagnostics)",
+                    output.diagnostics.len()
+                )
+            }
+            Self::Lower(diag) => write!(f, "OpenQASM 3 lowering failed: {}", diag.message),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Parses, expands, verifies, and lowers OpenQASM 3 source directly to [`qasmkit_ir::VerifiedIr`]
+/// using default [`AnalyzeOptions`] and [`LowerOptions`].
+///
+/// Note that [`LowerOptions::default`] requires explicit qubit initialization (`reset`);
+/// use [`compile_to_ir_with`] with [`LowerOptions::assume_zeroed`] when qubits start in `|0>`.
+///
+/// # Errors
+///
+/// Returns [`CompileError::Analysis`] if front-end verification fails, or
+/// [`CompileError::Lower`] if IR lowering fails.
+pub fn compile_to_ir(source: &str) -> Result<qasmkit_ir::VerifiedIr, CompileError> {
+    compile_to_ir_with(
+        "<input>",
+        source,
+        &qasmkit_common::NoopIncludeResolver,
+        &AnalyzeOptions::default(),
+        &LowerOptions::default(),
+    )
+}
+
+/// Parses, expands, verifies, and lowers OpenQASM 3 source directly to [`qasmkit_ir::VerifiedIr`]
+/// with explicit resolver, analysis options, and lowering options.
+///
+/// # Errors
+///
+/// Returns [`CompileError::Analysis`] if front-end verification fails, or
+/// [`CompileError::Lower`] if IR lowering fails.
+pub fn compile_to_ir_with(
+    source_name: &str,
+    source: &str,
+    resolver: &dyn qasmkit_common::IncludeResolver,
+    analyze_options: &AnalyzeOptions,
+    lower_options: &LowerOptions,
+) -> Result<qasmkit_ir::VerifiedIr, CompileError> {
+    let analyzed = analyze_with_options(source_name, source, resolver, analyze_options);
+    let Some(verified) = analyzed.verified() else {
+        return Err(CompileError::Analysis(Box::new(analyzed)));
+    };
+    to_ir_with_options(verified, lower_options).map_err(CompileError::Lower)
+}
+
+/// Symmetric alias for [`from_ir`], exporting a [`qasmkit_ir::VerifiedIr`] directly to
+/// canonical OpenQASM 3.0 source text.
+///
+/// # Errors
+///
+/// Returns the same diagnostics as [`from_ir`].
+pub fn emit_ir(ir: &qasmkit_ir::VerifiedIr) -> Result<String, qasmkit_common::Diagnostic> {
+    from_ir(ir)
+}

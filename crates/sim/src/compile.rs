@@ -490,6 +490,33 @@ impl Simulator {
         self.evolve_typed(plan)
     }
 
+    /// Compiles `ir` for [`OutputKind::Statevector`] and evolves it in double precision.
+    ///
+    /// For repeated runs or parameter sweeps, compile once with [`Self::compile`]
+    /// and call [`Self::evolve`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any compilation error from [`Self::compile`] or execution error
+    /// from [`Self::evolve`] (including [`SimError::Invalid`] if this simulator is
+    /// configured with [`crate::Precision::Single`]).
+    pub fn statevector(&self, ir: &VerifiedIr) -> Result<Statevector, SimError> {
+        let plan = self.compile(ir, OutputKind::Statevector)?;
+        self.evolve(&plan)
+    }
+
+    /// Compiles `ir` for [`OutputKind::Statevector`] and evolves it in single precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns any compilation error from [`Self::compile`] or execution error
+    /// from [`Self::evolve_single`] (including [`SimError::Invalid`] if this simulator
+    /// is configured with [`crate::Precision::Double`]).
+    pub fn statevector_single(&self, ir: &VerifiedIr) -> Result<Statevector32, SimError> {
+        let plan = self.compile(ir, OutputKind::Statevector)?;
+        self.evolve_single(&plan)
+    }
+
     fn evolve_typed<A: Amplitude>(&self, plan: &ExecutionPlan) -> Result<State<A>, SimError> {
         if plan.options.precision != A::PRECISION {
             return Err(SimError::Invalid(

@@ -16,6 +16,26 @@ impl crate::VerifiedProgram {
     pub fn to_ir(&self, options: &ToIrOptions) -> Result<qasmkit_ir::VerifiedIr, ToIrError> {
         to_ir(self, options)
     }
+
+    /// Convert this verified program to verified IR using default [`ToIrOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same conversion and verification errors as [`to_ir`].
+    pub fn to_ir_default(&self) -> Result<qasmkit_ir::VerifiedIr, ToIrError> {
+        to_ir(self, &ToIrOptions::default())
+    }
+}
+
+/// Convert a verified OpenQASM 2 program to verified IR using default [`ToIrOptions`].
+///
+/// # Errors
+///
+/// Returns the same conversion and verification errors as [`to_ir`].
+pub fn to_ir_default(
+    program: &crate::VerifiedProgram,
+) -> Result<qasmkit_ir::VerifiedIr, ToIrError> {
+    to_ir(program, &ToIrOptions::default())
 }
 
 /// Interpretation of primitive U, independent of the selected header.

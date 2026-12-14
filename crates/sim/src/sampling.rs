@@ -32,6 +32,35 @@ impl Default for RunOptions {
     }
 }
 
+impl RunOptions {
+    /// Creates sampling options requesting `shots` samples with default seed `0`.
+    pub const fn new(shots: u64) -> Self {
+        Self {
+            shots,
+            seed: 0,
+            memory: false,
+        }
+    }
+
+    /// Sets the number of samples to draw.
+    pub const fn with_shots(mut self, shots: u64) -> Self {
+        self.shots = shots;
+        self
+    }
+
+    /// Sets the root Philox RNG seed.
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Enables or disables retaining per-shot outcomes in [`SampleResult::memory`].
+    pub const fn with_memory(mut self, memory: bool) -> Self {
+        self.memory = memory;
+        self
+    }
+}
+
 /// One variable in declaration order.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClassicalRegister {
@@ -159,6 +188,34 @@ pub struct SampleResult {
     pub memory: Option<Vec<BitString>>,
     /// Actual sampling settings.
     pub metadata: SampleMetadata,
+}
+
+impl SampleResult {
+    /// Returns the total number of shots accumulated across [`Self::counts`].
+    pub fn total_shots(&self) -> u64 {
+        self.counts
+            .iter()
+            .fold(0u64, |acc, (_, count)| acc.saturating_add(*count))
+    }
+
+    /// Returns the most frequent outcome and its count, breaking ties by first occurrence.
+    pub fn most_probable(&self) -> Option<(&BitString, u64)> {
+        let mut best: Option<(&BitString, u64)> = None;
+        for (bits, count) in &self.counts {
+            if best.is_none_or(|(_, best_count)| *count > best_count) {
+                best = Some((bits, *count));
+            }
+        }
+        best
+    }
+
+    /// Formats [`Self::counts`] as `(bitstring, count)` pairs in MSB-first display order.
+    pub fn counts_by_bitstring(&self) -> Vec<(String, u64)> {
+        self.counts
+            .iter()
+            .map(|(bits, count)| (bits.to_string(), *count))
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -469,6 +526,37 @@ impl Simulator {
     /// from [`Self::run`].
     pub fn sample(&self, ir: &VerifiedIr, run: &RunOptions) -> Result<SampleResult, SimError> {
         self.run(&self.compile(ir, OutputKind::Samples)?, run)
+    }
+
+    /// Compiles `ir` for [`OutputKind::StabilizerSamples`] and samples with the
+    /// exact Clifford stabilizer tableau.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::Unsupported`] if `ir` contains non-Clifford gates or
+    /// unsupported operations, or any limit/execution error from [`Self::compile`]
+    /// or [`Self::run`].
+    pub fn sample_stabilizer(
+        &self,
+        ir: &VerifiedIr,
+        run: &RunOptions,
+    ) -> Result<SampleResult, SimError> {
+        self.run(&self.compile(ir, OutputKind::StabilizerSamples)?, run)
+    }
+
+    /// Samples `ir` automatically, preferring [`OutputKind::StabilizerSamples`]
+    /// for Clifford circuits and falling back to [`OutputKind::Samples`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns any non-fallback error from stabilizer compilation or any error
+    /// from state-vector compilation and execution.
+    pub fn sample_auto(&self, ir: &VerifiedIr, run: &RunOptions) -> Result<SampleResult, SimError> {
+        match self.compile(ir, OutputKind::StabilizerSamples) {
+            Ok(plan) => self.run(&plan, run),
+            Err(SimError::Unsupported { .. }) => self.sample(ir, run),
+            Err(err) => Err(err),
+        }
     }
 
     /// Executes a compiled sampling plan (`Samples` or `StabilizerSamples`) with no implicit measurements.

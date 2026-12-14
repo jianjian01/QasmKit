@@ -38,6 +38,36 @@ impl Default for LiftOptions {
     }
 }
 
+impl LiftOptions {
+    /// Returns options that authorize emitting explicit `reset` statements for uninitialized wires.
+    pub fn reset_to_zero() -> Self {
+        Self {
+            input: LiftInput::ResetToZero,
+            ..Self::default()
+        }
+    }
+
+    /// Returns options assuming the host supplies the initial quantum state without adding resets.
+    pub fn host_prepared() -> Self {
+        Self {
+            input: LiftInput::HostPrepared,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the target OpenQASM 3 version header (e.g., `Version::new(3, 1)`).
+    pub fn with_version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Sets the initial quantum state contract.
+    pub fn with_input(mut self, input: LiftInput) -> Self {
+        self.input = input;
+        self
+    }
+}
+
 type Result<T> = std::result::Result<T, Diagnostic>;
 fn error(span: Span, code: &'static str, msg: &'static str) -> Diagnostic {
     Diagnostic::error(msg)

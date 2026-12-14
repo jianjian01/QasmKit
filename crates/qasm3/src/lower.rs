@@ -28,6 +28,22 @@ impl Default for LowerOptions {
         }
     }
 }
+
+impl LowerOptions {
+    /// Returns options where the caller guarantees all qubits start in `|0>`.
+    pub fn assume_zeroed() -> Self {
+        Self {
+            assume_zeroed_qubits: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets whether the caller guarantees all qubits start in `|0>`.
+    pub const fn with_assume_zeroed_qubits(mut self, assume_zeroed_qubits: bool) -> Self {
+        self.assume_zeroed_qubits = assume_zeroed_qubits;
+        self
+    }
+}
 type Result<T> = std::result::Result<T, Diagnostic>;
 fn unsupported(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::error(msg)
@@ -73,6 +89,26 @@ fn copy(text: &str, span: Span) -> Result<String> {
 /// - `Q3R001` when default lowering work or operation limits are exceeded.
 pub fn to_ir(program: &VerifiedProgram) -> Result<ir::VerifiedIr> {
     to_ir_with_options(program, &LowerOptions::default())
+}
+
+impl VerifiedProgram {
+    /// Converts this verified program to [`ir::VerifiedIr`] using default [`LowerOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same diagnostics as [`to_ir`].
+    pub fn to_ir(&self) -> Result<ir::VerifiedIr> {
+        to_ir(self)
+    }
+
+    /// Converts this verified program to [`ir::VerifiedIr`] with explicit `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same diagnostics as [`to_ir_with_options`].
+    pub fn to_ir_with_options(&self, options: &LowerOptions) -> Result<ir::VerifiedIr> {
+        to_ir_with_options(self, options)
+    }
 }
 
 /// Lower with explicit budgets and host guarantees. The result has passed IR verification.

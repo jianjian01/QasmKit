@@ -3,7 +3,9 @@ use std::fmt::Write;
 
 use qasmkit_common::Diagnostic;
 use qasmkit_ir::VerifiedIr;
-use qasmkit_sim::{ResourceLimits, RunOptions, SimError, Simulator};
+use qasmkit_sim::{
+    CompileOptions, PauliTerm, Precision, ResourceLimits, RunOptions, SimError, Simulator,
+};
 
 const MAX_SHOTS: u64 = 1_000_000;
 const MAX_OUTPUT_BYTES: u64 = 64 << 20;
@@ -24,25 +26,43 @@ fn check_expansion(width: usize, outcomes: usize) -> Result<(), SimError> {
     Ok(())
 }
 
+fn default_limits() -> ResourceLimits {
+    ResourceLimits::default()
+        .with_max_shots(MAX_SHOTS)
+        .with_max_bytes(256 << 20)
+        .with_max_output_bytes(MAX_OUTPUT_BYTES)
+        .with_max_execution_work(1 << 30)
+}
+
+fn parse_precision(precision: &str) -> Result<Precision, Vec<Diagnostic>> {
+    match precision {
+        "double" => Ok(Precision::Double),
+        "single" => Ok(Precision::Single),
+        _ => Err(SimError::Invalid("precision must be 'double' or 'single'").to_diagnostics()),
+    }
+}
+
 pub(crate) fn sample(
     ir: &VerifiedIr,
     shots: u64,
     seed: u64,
+    method: &str,
 ) -> Result<BTreeMap<String, u64>, Vec<Diagnostic>> {
     if !(1..=MAX_SHOTS).contains(&shots) {
         return Err(SimError::Invalid("shots must be in 1..=1000000").to_diagnostics());
     }
-    let mut limits = ResourceLimits::default();
-    limits.max_shots = MAX_SHOTS;
-    limits.max_bytes = 256 << 20;
-    limits.max_output_bytes = MAX_OUTPUT_BYTES;
-    limits.max_execution_work = 1 << 30;
-    let mut run = RunOptions::default();
-    run.shots = shots;
-    run.seed = seed;
-    let result = Simulator::new(Default::default(), limits)
-        .sample(ir, &run)
-        .map_err(|error| error.to_diagnostics())?;
+    let limits = default_limits();
+    let run = RunOptions::new(shots).with_seed(seed);
+    let sim = Simulator::new(CompileOptions::default(), limits);
+    let result = match method {
+        "statevector" => sim.sample(ir, &run),
+        "stabilizer" => sim.sample_stabilizer(ir, &run),
+        "auto" => sim.sample_auto(ir, &run),
+        _ => Err(SimError::Invalid(
+            "method must be 'statevector', 'stabilizer', or 'auto'",
+        )),
+    }
+    .map_err(|error| error.to_diagnostics())?;
 
     // All outcomes share the same classical layout. Charge only distinct keys.
     if let Some((bits, _)) = result.counts.first() {
@@ -58,6 +78,82 @@ pub(crate) fn sample(
         counts.insert(key, count);
     }
     Ok(counts)
+}
+
+pub(crate) fn statevector(
+    ir: &VerifiedIr,
+    precision: &str,
+) -> Result<Vec<(f64, f64)>, Vec<Diagnostic>> {
+    let prec = parse_precision(precision)?;
+    let sim = Simulator::new(
+        CompileOptions::default().with_precision(prec),
+        default_limits(),
+    );
+    match prec {
+        Precision::Double => {
+            let sv = sim
+                .statevector(ir)
+                .map_err(|error| error.to_diagnostics())?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(sv.amplitudes().len())
+                .map_err(|_| SimError::Allocation.to_diagnostics())?;
+            out.extend(sv.amplitudes().iter().map(|c| (c.re, c.im)));
+            Ok(out)
+        }
+        Precision::Single => {
+            let sv = sim
+                .statevector_single(ir)
+                .map_err(|error| error.to_diagnostics())?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(sv.amplitudes().len())
+                .map_err(|_| SimError::Allocation.to_diagnostics())?;
+            out.extend(
+                sv.amplitudes()
+                    .iter()
+                    .map(|c| (f64::from(c.re), f64::from(c.im))),
+            );
+            Ok(out)
+        }
+    }
+}
+
+pub(crate) fn probabilities(ir: &VerifiedIr, precision: &str) -> Result<Vec<f64>, Vec<Diagnostic>> {
+    let prec = parse_precision(precision)?;
+    let sim = Simulator::new(
+        CompileOptions::default().with_precision(prec),
+        default_limits(),
+    );
+    match prec {
+        Precision::Double => sim
+            .statevector(ir)
+            .and_then(|sv| sv.probabilities())
+            .map_err(|error| error.to_diagnostics()),
+        Precision::Single => sim
+            .statevector_single(ir)
+            .and_then(|sv| sv.probabilities())
+            .map_err(|error| error.to_diagnostics()),
+    }
+}
+
+pub(crate) fn expectation(
+    ir: &VerifiedIr,
+    terms: &[String],
+    precision: &str,
+) -> Result<f64, Vec<Diagnostic>> {
+    let prec = parse_precision(precision)?;
+    let mut parsed = Vec::new();
+    parsed
+        .try_reserve_exact(terms.len())
+        .map_err(|_| SimError::Allocation.to_diagnostics())?;
+    for spec in terms {
+        parsed.push(PauliTerm::parse(spec).map_err(|error| error.to_diagnostics())?);
+    }
+    let sim = Simulator::new(
+        CompileOptions::default().with_precision(prec),
+        default_limits(),
+    );
+    sim.expectation_ir(ir, &parsed)
+        .map_err(|error| error.to_diagnostics())
 }
 
 #[cfg(test)]
@@ -84,8 +180,9 @@ mod tests {
             .measure(z, Some(ClbitRef::new(c, 1)), s)
             .unwrap();
         let ir = b.build_verified(&Default::default()).unwrap();
-        let counts = sample(&ir, 4096, 42).unwrap();
-        assert_eq!(counts, sample(&ir, 4096, 42).unwrap());
+        let counts = sample(&ir, 4096, 42, "statevector").unwrap();
+        assert_eq!(counts, sample(&ir, 4096, 42, "statevector").unwrap());
+        assert_eq!(counts, sample(&ir, 4096, 42, "auto").unwrap());
         assert_eq!(counts.len(), 2);
         assert_eq!(counts["00"] + counts["11"], 4096);
         assert!((1800..2300).contains(&counts["00"]));
@@ -105,7 +202,7 @@ mod tests {
             .unwrap();
         let ir = b.build_verified(&Default::default()).unwrap();
         assert_eq!(
-            sample(&ir, 8, 0).unwrap(),
+            sample(&ir, 8, 0, "statevector").unwrap(),
             BTreeMap::from([("01".into(), 8)])
         );
     }
@@ -125,13 +222,15 @@ mod tests {
         let ir = b.build_verified(&Default::default()).unwrap();
         for shots in [0, MAX_SHOTS + 1] {
             assert!(
-                sample(&ir, shots, 0).unwrap_err()[0]
+                sample(&ir, shots, 0, "statevector").unwrap_err()[0]
                     .message
                     .contains("shots")
             );
         }
         assert_eq!(
-            sample(&ir, 1, 0).unwrap_err()[0].code.as_deref(),
+            sample(&ir, 1, 0, "statevector").unwrap_err()[0]
+                .code
+                .as_deref(),
             Some("SIM002")
         );
     }

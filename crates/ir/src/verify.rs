@@ -109,6 +109,42 @@ impl VerifiedIr {
     pub fn qreg(&self, id: QubitRegId) -> Option<&QubitReg> {
         self.qregs().get(id.index())
     }
+
+    /// Computes circuit statistics and logical depth using default [`StatsOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StatsError`] if the default analysis work budget is exceeded.
+    pub fn stats(&self) -> Result<CircuitStats, StatsError> {
+        analyze_stats(self, &StatsOptions::default())
+    }
+
+    /// Computes circuit statistics and logical depth using explicit `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StatsError`] if the configured work budget is exceeded.
+    pub fn stats_with(&self, options: &StatsOptions) -> Result<CircuitStats, StatsError> {
+        analyze_stats(self, options)
+    }
+
+    /// Inlines composite gate definitions using default [`InlineOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InlineError`] if an inlining or verification budget is exceeded.
+    pub fn inline_gates(&self) -> Result<Self, InlineError> {
+        inline_gates(self, &InlineOptions::default())
+    }
+
+    /// Inlines composite gate definitions and optionally decomposes into a target basis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InlineError`] if an inlining, decomposition, or verification error occurs.
+    pub fn inline_gates_with(&self, options: &InlineOptions) -> Result<Self, InlineError> {
+        inline_gates(self, options)
+    }
 }
 
 impl IrProgram {

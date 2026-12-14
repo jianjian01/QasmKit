@@ -246,6 +246,8 @@ pub struct FrontendOptions {
     pub qelib1: Qelib1Choice,
     /// Explicit `-I` / `--include-dir` search paths in CLI order.
     pub include_dirs: Vec<PathBuf>,
+    /// Assume all OpenQASM 3 qubits start in `|0>` during IR lowering (`--assume-zeroed`).
+    pub assume_zeroed: bool,
 }
 
 impl FrontendOptions {
@@ -413,6 +415,8 @@ pub struct AnalyzedInput {
     pub output: AnalyzedProgram,
     /// Whether the CLI disk resolver itself aborted due to remaining-byte budget exhaustion.
     pub resolver_budget_exceeded: bool,
+    /// Whether `--assume-zeroed` was requested for OpenQASM 3 IR lowering.
+    pub assume_zeroed: bool,
 }
 
 /// Runs the OpenQASM 2 or OpenQASM 3 analysis pipeline on `input` with an isolated disk resolver.
@@ -459,6 +463,7 @@ pub fn analyze_input(
         display_name: input.display_name.clone(),
         output,
         resolver_budget_exceeded: resolver.budget_exceeded(),
+        assume_zeroed: frontend.assume_zeroed,
     }
 }
 
@@ -519,7 +524,9 @@ pub fn lower_analyzed_to_ir(
             let Some(verified) = out.verified() else {
                 return Err((Vec::new(), classify_analysis(analyzed, false)));
             };
-            qasm3::to_ir(verified).map_err(|diag| {
+            let lower_opts =
+                qasm3::LowerOptions::default().with_assume_zeroed_qubits(analyzed.assume_zeroed);
+            qasm3::to_ir_with_options(verified, &lower_opts).map_err(|diag| {
                 let status = classify_qasm3_diagnostic(&diag);
                 (vec![diag], status)
             })

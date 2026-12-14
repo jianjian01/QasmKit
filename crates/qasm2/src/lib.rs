@@ -95,7 +95,7 @@ pub mod builder;
 mod convert;
 pub use convert::{
     ConversionLimitKind, FromIrError, FromIrOptions, FromIrOutput, PhaseLoss, StdlibRecognition,
-    ToIrError, ToIrOptions, UGateConvention, from_ir, to_ir,
+    ToIrError, ToIrOptions, UGateConvention, from_ir, to_ir, to_ir_default,
 };
 pub mod diagnostic;
 pub mod emit;
@@ -380,6 +380,148 @@ pub fn analyze(source_name: &str, source: &str) -> FullAnalyzeOutput {
         &NoopIncludeResolver,
         &AnalyzeOptions::default(),
     )
+}
+
+/// Convenience wrapper around [`analyze`] using `"<input>"` as the source name.
+pub fn analyze_str(source: &str) -> FullAnalyzeOutput {
+    analyze("<input>", source)
+}
+
+/// Error returned by [`compile_to_ir`] and [`compile_to_ir_with`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CompileError {
+    /// Front-end lexing, parsing, include expansion, or semantic analysis failed.
+    Analysis(Box<FullAnalyzeOutput>),
+    /// Lowering the verified program into IR failed.
+    Lower(ToIrError),
+}
+
+impl CompileError {
+    /// Returns diagnostics collected from the failing stage.
+    pub fn diagnostics(&self) -> Vec<qasmkit_common::Diagnostic> {
+        match self {
+            Self::Analysis(output) => output.diagnostics().to_vec(),
+            Self::Lower(err) => err.to_diagnostics(),
+        }
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Analysis(output) => {
+                write!(
+                    f,
+                    "OpenQASM 2 analysis failed ({} diagnostics)",
+                    output.diagnostics().len()
+                )
+            }
+            Self::Lower(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Analysis(_) => None,
+            Self::Lower(err) => Some(err),
+        }
+    }
+}
+
+/// Parses, expands, verifies, and lowers OpenQASM 2 source directly to [`qasmkit_ir::VerifiedIr`]
+/// using default [`AnalyzeOptions`] and [`ToIrOptions`].
+///
+/// # Errors
+///
+/// Returns [`CompileError::Analysis`] if front-end verification fails, or
+/// [`CompileError::Lower`] if IR lowering or verification fails.
+pub fn compile_to_ir(source: &str) -> Result<qasmkit_ir::VerifiedIr, CompileError> {
+    compile_to_ir_with(
+        "<input>",
+        source,
+        &NoopIncludeResolver,
+        &AnalyzeOptions::default(),
+        &ToIrOptions::default(),
+    )
+}
+
+/// Parses, expands, verifies, and lowers OpenQASM 2 source directly to [`qasmkit_ir::VerifiedIr`]
+/// with explicit resolver, analysis options, and lowering options.
+///
+/// # Errors
+///
+/// Returns [`CompileError::Analysis`] if front-end verification fails, or
+/// [`CompileError::Lower`] if IR lowering or verification fails.
+pub fn compile_to_ir_with(
+    source_name: &str,
+    source: &str,
+    resolver: &dyn IncludeResolver,
+    analyze_options: &AnalyzeOptions,
+    to_ir_options: &ToIrOptions,
+) -> Result<qasmkit_ir::VerifiedIr, CompileError> {
+    let analyzed = analyze_with_options(source_name, source, resolver, analyze_options);
+    let Some(verified) = analyzed.verified() else {
+        return Err(CompileError::Analysis(Box::new(analyzed)));
+    };
+    to_ir(verified, to_ir_options).map_err(CompileError::Lower)
+}
+
+/// Error returned by [`emit_ir`] and [`emit_ir_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EmitIrError {
+    /// Lifting IR to an OpenQASM 2 AST failed.
+    FromIr(FromIrError),
+    /// Emitting the lifted OpenQASM 2 AST to source text failed.
+    Emit(EmitError),
+}
+
+impl std::fmt::Display for EmitIrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FromIr(err) => err.fmt(f),
+            Self::Emit(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EmitIrError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::FromIr(err) => Some(err),
+            Self::Emit(err) => Some(err),
+        }
+    }
+}
+
+/// Lifts a [`qasmkit_ir::VerifiedIr`] directly to canonical strict OpenQASM 2.0 source text
+/// using default [`FromIrOptions`] and [`EmitOptions`].
+///
+/// # Errors
+///
+/// Returns [`EmitIrError::FromIr`] if lifting fails or [`EmitIrError::Emit`] if
+/// source emission fails.
+pub fn emit_ir(ir: &qasmkit_ir::VerifiedIr) -> Result<String, EmitIrError> {
+    emit_ir_with(ir, &FromIrOptions::default(), &EmitOptions::default())
+}
+
+/// Lifts a [`qasmkit_ir::VerifiedIr`] directly to canonical strict OpenQASM 2.0 source text
+/// with explicit lifting and emission options.
+///
+/// # Errors
+///
+/// Returns [`EmitIrError::FromIr`] if lifting fails or [`EmitIrError::Emit`] if
+/// source emission fails.
+pub fn emit_ir_with(
+    ir: &qasmkit_ir::VerifiedIr,
+    from_ir_options: &FromIrOptions,
+    emit_options: &EmitOptions,
+) -> Result<String, EmitIrError> {
+    let lifted = from_ir(ir, from_ir_options).map_err(EmitIrError::FromIr)?;
+    emit_program(&lifted.into_program(), emit_options).map_err(EmitIrError::Emit)
 }
 
 /// Parses, expands, and semantically analyzes `source` using `resolver` and `options`.

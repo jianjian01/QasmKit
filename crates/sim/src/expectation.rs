@@ -48,6 +48,65 @@ impl PauliTerm {
         }
     }
 
+    /// Creates a unit-weight single-qubit Pauli observable (for example `Z` on qubit `0`).
+    pub fn single(qubit: usize, pauli: Pauli) -> Self {
+        Self {
+            coefficient: 1.0,
+            factors: vec![(qubit, pauli)],
+        }
+    }
+
+    /// Parses a weighted Pauli product string such as `"Z0"`, `"-0.5 X0 Y2"`,
+    /// `"+1.25 Z0 Z1"`, or `"I"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::Invalid`] if the string is empty, contains a non-finite
+    /// coefficient, an unrecognized Pauli token, or an invalid qubit index.
+    pub fn parse(spec: &str) -> Result<Self, SimError> {
+        let mut tokens = spec.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return Err(SimError::Invalid("empty Pauli term"));
+        };
+        let mut coefficient = 1.0;
+        let mut factors = Vec::new();
+        let first_factor = if let Ok(val) = first.parse::<f64>() {
+            if !val.is_finite() {
+                return Err(SimError::Invalid("non-finite Pauli coefficient"));
+            }
+            coefficient = val;
+            None
+        } else {
+            Some(first)
+        };
+        for tok in first_factor.into_iter().chain(tokens) {
+            if tok.eq_ignore_ascii_case("I") {
+                continue;
+            }
+            let mut chars = tok.chars();
+            let op = match chars.next() {
+                Some('I' | 'i') => Pauli::I,
+                Some('X' | 'x') => Pauli::X,
+                Some('Y' | 'y') => Pauli::Y,
+                Some('Z' | 'z') => Pauli::Z,
+                _ => return Err(SimError::Invalid("invalid Pauli operator token")),
+            };
+            let rest = chars.as_str();
+            if rest.is_empty() {
+                return Err(SimError::Invalid("missing qubit index in Pauli factor"));
+            }
+            let qubit = rest
+                .parse::<usize>()
+                .map_err(|_| SimError::Invalid("invalid qubit index in Pauli factor"))?;
+            factors.try_reserve(1)?;
+            factors.push((qubit, op));
+        }
+        Ok(Self {
+            coefficient,
+            factors,
+        })
+    }
+
     fn masks(&self, width: usize) -> Result<(usize, usize), SimError> {
         if !self.coefficient.is_finite() {
             return Err(SimError::Invalid("non-finite Pauli coefficient"));
@@ -70,6 +129,14 @@ impl PauliTerm {
             }
         }
         Ok((flip, sign))
+    }
+}
+
+impl std::str::FromStr for PauliTerm {
+    type Err = SimError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
@@ -385,6 +452,25 @@ impl Simulator {
                 .0
                 .expectation(terms),
         }
+    }
+
+    /// Compiles `ir` for [`crate::OutputKind::Statevector`] and evaluates the
+    /// real expectation value of `terms`.
+    ///
+    /// For repeated evaluations on the same circuit, compile once with
+    /// [`Self::compile`] and call [`Self::expectation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any compilation error from [`Self::compile`] or evaluation error
+    /// from [`Self::expectation`].
+    pub fn expectation_ir(
+        &self,
+        ir: &qasmkit_ir::VerifiedIr,
+        terms: &[PauliTerm],
+    ) -> Result<f64, SimError> {
+        let plan = self.compile(ir, crate::OutputKind::Statevector)?;
+        self.expectation(&plan, terms)
     }
 
     /// Evaluates the same Pauli sum on each state-vector plan in input order.

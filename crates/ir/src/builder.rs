@@ -3,7 +3,7 @@
 use crate::{
     AssignTarget, BarrierTargets, Block, BlockId, ClassicalVar, ClbitRef, ExprId, ExprNode,
     GateBodyOp, GateDef, GateDefKind, GateId, GateTarget, IrError, IrProgram, Op, Param, QubitId,
-    QubitOperand, QubitReg, QubitRegId, VarId, VerifiedIr, VerifyOptions,
+    QubitOperand, QubitReg, QubitRegId, StandardGate, VarId, VerifiedIr, VerifyOptions,
 };
 use qasmkit_common::Span;
 
@@ -215,6 +215,15 @@ impl IrBuilder {
             .into_verified(options)
             .map_err(|(_, errors)| errors)
     }
+
+    /// Consumes the builder and validates the program under default [`VerifyOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns verification errors for invalid IR or exhausted default limits.
+    pub fn build_verified_default(self) -> Result<VerifiedIr, Vec<IrError>> {
+        self.build_verified(&VerifyOptions::default())
+    }
 }
 
 /// Appends operations to one [`Block`] and expressions to its owning program.
@@ -347,5 +356,153 @@ impl BlockBuilder<'_> {
             else_block,
             span,
         })
+    }
+
+    /// Applies an unmodified [`StandardGate`] with [`Span::DUMMY`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `IR001` if the targets cannot be copied or the block cannot grow.
+    pub fn std_gate(
+        &mut self,
+        gate: StandardGate,
+        params: Vec<Param>,
+        targets: &[QubitId],
+    ) -> Result<&mut Self, IrError> {
+        self.gate(GateTarget::Standard(gate), params, targets, Span::DUMMY)
+    }
+
+    /// Applies a Hadamard (`H`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn h(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::H, Vec::new(), &[qubit])
+    }
+
+    /// Applies a Pauli-X (`X`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn x(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::X, Vec::new(), &[qubit])
+    }
+
+    /// Applies a Pauli-Y (`Y`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn y(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Y, Vec::new(), &[qubit])
+    }
+
+    /// Applies a Pauli-Z (`Z`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn z(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Z, Vec::new(), &[qubit])
+    }
+
+    /// Applies a phase (`S`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn s(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::S, Vec::new(), &[qubit])
+    }
+
+    /// Applies an inverse phase (`Sdg`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn sdg(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Sdg, Vec::new(), &[qubit])
+    }
+
+    /// Applies a `T` gate to `qubit` with [`Span::DUMMY`].
+    pub fn t(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::T, Vec::new(), &[qubit])
+    }
+
+    /// Applies an inverse `T` (`Tdg`) gate to `qubit` with [`Span::DUMMY`].
+    pub fn tdg(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Tdg, Vec::new(), &[qubit])
+    }
+
+    /// Applies an `Rx(angle)` rotation to `qubit` with [`Span::DUMMY`].
+    pub fn rx(&mut self, angle: f64, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Rx, vec![Param::Float(angle)], &[qubit])
+    }
+
+    /// Applies an `Ry(angle)` rotation to `qubit` with [`Span::DUMMY`].
+    pub fn ry(&mut self, angle: f64, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Ry, vec![Param::Float(angle)], &[qubit])
+    }
+
+    /// Applies an `Rz(angle)` rotation to `qubit` with [`Span::DUMMY`].
+    pub fn rz(&mut self, angle: f64, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Rz, vec![Param::Float(angle)], &[qubit])
+    }
+
+    /// Applies a phase gate `P(angle)` to `qubit` with [`Span::DUMMY`].
+    pub fn p(&mut self, angle: f64, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::P, vec![Param::Float(angle)], &[qubit])
+    }
+
+    /// Applies a single-qubit Euler gate `U(theta, phi, lambda)` to `qubit` with [`Span::DUMMY`].
+    pub fn u(
+        &mut self,
+        theta: f64,
+        phi: f64,
+        lambda: f64,
+        qubit: QubitId,
+    ) -> Result<&mut Self, IrError> {
+        self.std_gate(
+            StandardGate::U,
+            vec![Param::Float(theta), Param::Float(phi), Param::Float(lambda)],
+            &[qubit],
+        )
+    }
+
+    /// Applies a controlled-NOT (`CX`) gate with [`Span::DUMMY`].
+    pub fn cx(&mut self, control: QubitId, target: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Cx, Vec::new(), &[control, target])
+    }
+
+    /// Applies a controlled-Z (`CZ`) gate with [`Span::DUMMY`].
+    pub fn cz(&mut self, control: QubitId, target: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Cz, Vec::new(), &[control, target])
+    }
+
+    /// Applies a `SWAP` gate between `a` and `b` with [`Span::DUMMY`].
+    pub fn swap(&mut self, a: QubitId, b: QubitId) -> Result<&mut Self, IrError> {
+        self.std_gate(StandardGate::Swap, Vec::new(), &[a, b])
+    }
+
+    /// Measures `qubit` into `clbit` with [`Span::DUMMY`].
+    pub fn measure_to(&mut self, qubit: QubitId, clbit: ClbitRef) -> Result<&mut Self, IrError> {
+        self.measure(qubit, Some(clbit), Span::DUMMY)
+    }
+
+    /// Resets `qubit` to `|0>` with [`Span::DUMMY`].
+    pub fn reset_qubit(&mut self, qubit: QubitId) -> Result<&mut Self, IrError> {
+        self.reset(qubit, Span::DUMMY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ergonomic_builder_and_verified_helpers() {
+        let mut b = IrBuilder::new();
+        let q = b.add_qreg("q", 2, Span::DUMMY).unwrap();
+        let q0 = b.qubit(q, 0, Span::DUMMY).unwrap();
+        let q1 = b.qubit(q, 1, Span::DUMMY).unwrap();
+        let c = b.add_bit_reg("c", 2, Span::DUMMY).unwrap();
+        b.entry()
+            .reset_qubit(q0)
+            .unwrap()
+            .h(q0)
+            .unwrap()
+            .rz(0.5, q0)
+            .unwrap()
+            .cx(q0, q1)
+            .unwrap()
+            .measure_to(q0, ClbitRef::new(c, 0))
+            .unwrap()
+            .measure_to(q1, ClbitRef::new(c, 1))
+            .unwrap();
+        let verified = b.build_verified_default().unwrap();
+        let stats = verified.stats().unwrap();
+        assert_eq!(stats.num_qubits, 2);
+        assert_eq!(stats.measure_count, 2);
+        assert_eq!(stats.reset_count, 1);
+        let inlined = verified.inline_gates().unwrap();
+        assert_eq!(inlined.num_qubits(), 2);
     }
 }

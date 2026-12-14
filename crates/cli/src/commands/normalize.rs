@@ -153,6 +153,25 @@ pub fn execute(args: &NormalizeArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
         }
     };
 
+    if args.check {
+        if emitted == loaded.source {
+            return ExitStatus::Ok;
+        }
+        if !args.quiet {
+            if wrote_stderr && write_stderr(ctx.stderr, "\n").is_err() {
+                return ExitStatus::Io;
+            }
+            let msg = render_plain_error(
+                &format!("`{}` is not normalized", loaded.display_name),
+                use_color,
+            );
+            if write_stderr(ctx.stderr, &msg).is_err() {
+                return ExitStatus::Io;
+            }
+        }
+        return ExitStatus::Processing;
+    }
+
     write_command_output(
         &args.output,
         loaded.canonical_path.as_deref(),

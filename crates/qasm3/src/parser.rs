@@ -29,6 +29,17 @@ pub struct ParseOutput {
     pub truncated: bool,
 }
 
+impl ParseOutput {
+    /// Returns `true` if parsing failed or emitted any error diagnostic.
+    pub fn has_errors(&self) -> bool {
+        self.failed
+            || self
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == qasmkit_common::Severity::Error)
+    }
+}
+
 /// Parse a standalone file using the default version and budgets.
 pub fn parse(source: &str) -> ParseOutput {
     parse_with_options(source, &ParseOptions::default())

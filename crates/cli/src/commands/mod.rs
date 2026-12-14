@@ -1,10 +1,13 @@
 //! CLI subcommand implementations.
 
 pub mod check;
+pub mod convert;
 pub mod decompose;
 pub mod expand;
+pub mod expect;
 pub mod normalize;
 pub mod sample;
+pub mod statevector;
 pub mod stats;
 
 use std::io::{Read, Write};

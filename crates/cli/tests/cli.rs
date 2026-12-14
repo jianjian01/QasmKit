@@ -241,7 +241,7 @@ fn option_conflicts_duplicates_missing_inputs_and_duplicate_stdin_exit_2() {
         ),
         (
             &["sample", "--method", "bogus", "a.qasm"][..],
-            "expected `statevector` or `stabilizer`",
+            "expected `auto`, `statevector`, or `stabilizer`",
         ),
         (
             &["normalize", "-I", "gates", "a.qasm"][..],

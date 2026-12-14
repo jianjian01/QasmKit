@@ -8,8 +8,9 @@ use crate::input::InputSpec;
 use crate::output::{ColorMode, OutputArgs, OutputFormat, OutputTarget};
 use crate::pipeline::{
     BasisChoice, CompatPreset, FrontendOptions, InlineMode, LanguageChoice, Qelib1Choice,
-    StatsMode, TargetChoice,
+    ResolvedLanguage, StatsMode, TargetChoice,
 };
+use qasmkit_sim::{PauliTerm, Precision};
 
 /// Package version baked into the binary at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,6 +24,8 @@ pub const DEFAULT_SAMPLE_SEED: u64 = 0;
 /// Simulation backend selected via `qasmkit sample --method`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SampleMethod {
+    /// Automatically prefer Clifford stabilizer sampling and fall back to statevector.
+    Auto,
     /// Exact state-vector sampling (`OutputKind::Samples`).
     #[default]
     Statevector,
@@ -34,6 +37,7 @@ impl SampleMethod {
     /// Canonical lowercase name used in text and JSON output.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Statevector => "statevector",
             Self::Stabilizer => "stabilizer",
         }
@@ -49,12 +53,18 @@ pub enum HelpTopic {
     Stats,
     /// Help text for `qasmkit sample`.
     Sample,
+    /// Help text for `qasmkit statevector`.
+    Statevector,
+    /// Help text for `qasmkit expect`.
+    Expect,
     /// Help text for `qasmkit normalize`.
     Normalize,
     /// Help text for `qasmkit expand`.
     Expand,
     /// Help text for `qasmkit decompose`.
     Decompose,
+    /// Help text for `qasmkit convert`.
+    Convert,
 }
 
 /// Shared options parsed for analysis-backed subcommands.
@@ -109,8 +119,56 @@ pub struct SampleArgs {
     pub shots: u64,
     /// Root Philox random seed.
     pub seed: u64,
-    /// Simulation backend (`statevector` or `stabilizer`).
+    /// Simulation backend (`auto`, `statevector`, or `stabilizer`).
     pub method: SampleMethod,
+    /// Amplitude precision (`double` or `single`).
+    pub precision: Precision,
+    /// Optional thread limit override (`--threads`).
+    pub threads: Option<usize>,
+    /// Enable fast simulator optimizations (`--optimize`).
+    pub optimize: bool,
+    /// Single input path or `-` (stdin).
+    pub input: InputSpec,
+}
+
+/// Validated arguments for `qasmkit statevector`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatevectorArgs {
+    /// Shared frontend and diagnostic options.
+    pub common: CommonArgs,
+    /// Output representation (`text` or `json`).
+    pub format: OutputFormat,
+    /// Output destination (`stdout` or protected file path).
+    pub output: OutputArgs,
+    /// Output measurement probabilities instead of complex amplitudes.
+    pub probabilities: bool,
+    /// Amplitude precision (`double` or `single`).
+    pub precision: Precision,
+    /// Optional thread limit override (`--threads`).
+    pub threads: Option<usize>,
+    /// Enable fast simulator optimizations (`--optimize`).
+    pub optimize: bool,
+    /// Single input path or `-` (stdin).
+    pub input: InputSpec,
+}
+
+/// Validated arguments for `qasmkit expect`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpectArgs {
+    /// Shared frontend and diagnostic options.
+    pub common: CommonArgs,
+    /// Output representation (`text` or `json`).
+    pub format: OutputFormat,
+    /// Output destination (`stdout` or protected file path).
+    pub output: OutputArgs,
+    /// Weighted Pauli terms whose sum is evaluated.
+    pub pauli_terms: Vec<PauliTerm>,
+    /// Amplitude precision (`double` or `single`).
+    pub precision: Precision,
+    /// Optional thread limit override (`--threads`).
+    pub threads: Option<usize>,
+    /// Enable fast simulator optimizations (`--optimize`).
+    pub optimize: bool,
     /// Single input path or `-` (stdin).
     pub input: InputSpec,
 }
@@ -126,6 +184,8 @@ pub struct NormalizeArgs {
     pub color: ColorMode,
     /// Suppress diagnostic count summaries on stderr.
     pub quiet: bool,
+    /// Check whether input is already normalized without emitting output.
+    pub check: bool,
     /// Output destination (`stdout` or protected file path).
     pub output: OutputArgs,
     /// Single input path or `-` (stdin).
@@ -160,8 +220,23 @@ pub struct DecomposeArgs {
     pub input: InputSpec,
 }
 
-/// Parsed top-level CLI request.
+/// Validated arguments for `qasmkit convert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertArgs {
+    /// Shared frontend and diagnostic options.
+    pub common: CommonArgs,
+    /// Target output language (`qasm2` or `qasm3`).
+    pub to: ResolvedLanguage,
+    /// Explicitly opt into dropping unrepresentable uncontrolled global phase (`LQ2W001`).
+    pub allow_phase_loss: bool,
+    /// Output destination (`stdout` or protected file path).
+    pub output: OutputArgs,
+    /// Single input path or `-` (stdin).
+    pub input: InputSpec,
+}
+
+/// Parsed top-level CLI request.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Print top-level or subcommand help to stdout and exit `0`.
     Help(Option<HelpTopic>),
@@ -173,12 +248,18 @@ pub enum Command {
     Stats(StatsArgs),
     /// Run ideal CPU sampling for one input.
     Sample(SampleArgs),
+    /// Evolve a pure-unitary circuit and print its statevector or probabilities.
+    Statevector(StatevectorArgs),
+    /// Evaluate the expectation value of a Pauli sum on a pure-unitary circuit.
+    Expect(ExpectArgs),
     /// Normalize a single OpenQASM 2/3 root file while preserving `include` directives.
     Normalize(NormalizeArgs),
     /// Expand includes and emit self-contained canonical OpenQASM 2/3 source.
     Expand(ExpandArgs),
     /// Inline composite gates, decompose into a target basis, or convert between versions.
     Decompose(DecomposeArgs),
+    /// Convert between OpenQASM 2 and OpenQASM 3 without forcing gate inlining.
+    Convert(ConvertArgs),
 }
 
 /// Top-level usage summary shared by `--help` and missing-command diagnostics.
@@ -198,12 +279,15 @@ Command-line tool for OpenQASM 2 and 3 circuits
 {USAGE}
 
 Commands:
-  check      Validate OpenQASM 2/3 files and included dependencies
-  stats      Report circuit registers, gate counts, operations, and logical depth
-  sample     Run ideal CPU sampling and report classical bitstring counts
-  normalize  Normalize a root OpenQASM 2/3 file while preserving include directives
-  expand     Expand includes into self-contained canonical OpenQASM 2/3 source
-  decompose  Inline composite gates, decompose to a basis, or convert between versions
+  check        Validate OpenQASM 2/3 files and included dependencies
+  stats        Report circuit registers, gate counts, operations, and logical depth
+  sample       Run ideal CPU sampling and report classical bitstring counts
+  statevector  Evolve a pure-unitary circuit and report amplitudes or probabilities
+  expect       Evaluate a Pauli observable expectation value on a pure-unitary circuit
+  normalize    Normalize a root OpenQASM 2/3 file while preserving include directives (alias: fmt)
+  expand       Expand includes into self-contained canonical OpenQASM 2/3 source
+  decompose    Inline composite gates, decompose to a basis, or convert between versions
+  convert      Convert between OpenQASM 2 and OpenQASM 3 via IR without forcing inlining
 
 Options:
   -h, --help     Print help information
@@ -358,6 +442,87 @@ Options:
   -h, --help                       Print help information
 "
         .to_owned(),
+        HelpTopic::Convert => "\
+Usage:
+  qasmkit convert --to <qasm2|qasm3> [OPTIONS] <INPUT>
+
+Convert between OpenQASM 2 and OpenQASM 3 via verified IR without forcing gate inlining.
+
+Arguments:
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
+
+Options:
+      --to <qasm2|qasm3>           Target output language (required)
+      --allow-phase-loss           Drop unrepresentable uncontrolled global phase for QASM 2 (LQ2W001)
+      --assume-zeroed              Assume OpenQASM 3 qubits start in |0> during IR lowering
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
+  -I, --include-dir <DIR>          Add an include search directory (repeatable)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
+  -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
+  -f, --force                      Allow `-o` to overwrite an existing regular file
+      --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
+      --quiet                      Hide diagnostic count summaries
+  -h, --help                       Print help information
+"
+        .to_owned(),
+        HelpTopic::Statevector => "\
+Usage:
+  qasmkit statevector [OPTIONS] <INPUT>
+
+Evolve a pure-unitary OpenQASM 2/3 circuit and report state amplitudes or probabilities.
+
+Arguments:
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
+
+Options:
+      --probabilities              Report measurement probabilities instead of complex amplitudes
+      --precision <double|single>  Amplitude precision (default: double)
+      --threads <N>                Maximum execution threads (positive integer)
+      --optimize                   Enable opt-in simulator optimizations
+      --assume-zeroed              Assume OpenQASM 3 qubits start in |0> during IR lowering
+      --format <text|json>         Select output format (default: text)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
+  -I, --include-dir <DIR>          Add an include search directory (repeatable)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
+  -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
+  -f, --force                      Allow `-o` to overwrite an existing regular file
+      --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
+      --quiet                      Hide diagnostic count summaries
+  -h, --help                       Print help information
+"
+        .to_owned(),
+        HelpTopic::Expect => "\
+Usage:
+  qasmkit expect --pauli <TERM>... [OPTIONS] <INPUT>
+
+Evaluate the expectation value of a weighted sum of Pauli observables.
+
+Arguments:
+  <INPUT>  OpenQASM 2/3 file path, or `-` to read standard input
+
+Options:
+      --pauli <TERM>               Pauli product term (repeatable, e.g. \"Z0 Z1\" or \"-0.5 X0\")
+      --precision <double|single>  Amplitude precision (default: double)
+      --threads <N>                Maximum execution threads (positive integer)
+      --optimize                   Enable opt-in simulator optimizations
+      --assume-zeroed              Assume OpenQASM 3 qubits start in |0> during IR lowering
+      --format <text|json>         Select output format (default: text)
+      --lang <auto|qasm2|qasm3>    Select input language (default: auto)
+      --strict                     Use strict OpenQASM preset
+      --relaxed                    Use relaxed OpenQASM preset (default)
+  -I, --include-dir <DIR>          Add an include search directory (repeatable)
+      --qelib1 <spec|qiskit|none>  Select embedded qelib1.inc preset for QASM 2 (default: spec)
+  -o, --output <PATH>              Write output to PATH instead of stdout (`-` for stdout)
+  -f, --force                      Allow `-o` to overwrite an existing regular file
+      --color <auto|always|never>  Control ANSI colors on stderr (default: auto)
+      --quiet                      Hide diagnostic count summaries
+  -h, --help                       Print help information
+"
+        .to_owned(),
     }
 }
 
@@ -413,9 +578,12 @@ where
                 Some("check") => return parse_check_args(&mut iter),
                 Some("stats") => return parse_stats_args(&mut iter),
                 Some("sample") => return parse_sample_args(&mut iter),
-                Some("normalize") => return parse_normalize_args(&mut iter),
+                Some("statevector") => return parse_statevector_args(&mut iter),
+                Some("expect") => return parse_expect_args(&mut iter),
+                Some("normalize" | "fmt") => return parse_normalize_args(&mut iter),
                 Some("expand") => return parse_expand_args(&mut iter),
                 Some("decompose") => return parse_decompose_args(&mut iter),
+                Some("convert") => return parse_convert_args(&mut iter),
                 _ => {}
             }
         }
@@ -516,7 +684,7 @@ fn set_version(help: bool, version: &mut bool) -> Result<(), UsageError> {
     Ok(())
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SubcommandSpec {
     name: &'static str,
     allow_multiple_inputs: bool,
@@ -525,11 +693,17 @@ struct SubcommandSpec {
     allow_format: bool,
     allow_output_file: bool,
     allow_sample_options: bool,
+    allow_sim_tuning: bool,
+    allow_probabilities: bool,
+    allow_pauli: bool,
+    allow_assume_zeroed: bool,
+    allow_normalize_check: bool,
     allow_stats_inline: bool,
     allow_decompose_inline_only: bool,
     allow_basis: bool,
     allow_phase_loss: bool,
     allow_target: bool,
+    allow_to: bool,
 }
 
 #[derive(Default)]
@@ -538,6 +712,7 @@ struct SubcommandState {
     seen_other_option: bool,
     lang: Option<LanguageChoice>,
     target: Option<TargetChoice>,
+    to: Option<ResolvedLanguage>,
     preset: Option<CompatPreset>,
     qelib1: Option<Qelib1Choice>,
     color: Option<ColorMode>,
@@ -545,11 +720,18 @@ struct SubcommandState {
     deny_warnings: bool,
     quiet: bool,
     include_dirs: Vec<PathBuf>,
+    assume_zeroed: bool,
+    normalize_check: bool,
     output: Option<OutputTarget>,
     force: bool,
     shots: Option<u64>,
     seed: Option<u64>,
     method: Option<SampleMethod>,
+    precision: Option<Precision>,
+    threads: Option<usize>,
+    optimize: bool,
+    probabilities: bool,
+    pauli_terms: Vec<PauliTerm>,
     inline_flag: bool,
     inline_only_flag: bool,
     basis: Option<BasisChoice>,
@@ -562,12 +744,19 @@ struct ParsedSubcommand {
     help: bool,
     common: CommonArgs,
     target: TargetChoice,
+    to: Option<ResolvedLanguage>,
     deny_warnings: bool,
+    normalize_check: bool,
     format: OutputFormat,
     output: OutputArgs,
     shots: u64,
     seed: u64,
     method: SampleMethod,
+    precision: Precision,
+    threads: Option<usize>,
+    optimize: bool,
+    probabilities: bool,
+    pauli_terms: Vec<PauliTerm>,
     inline_flag: bool,
     basis: Option<BasisChoice>,
     allow_phase_loss: bool,
@@ -586,13 +775,7 @@ where
             allow_include_and_qelib1: true,
             allow_deny_warnings: true,
             allow_format: true,
-            allow_output_file: false,
-            allow_sample_options: false,
-            allow_stats_inline: false,
-            allow_decompose_inline_only: false,
-            allow_basis: false,
-            allow_phase_loss: false,
-            allow_target: false,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
@@ -614,17 +797,13 @@ where
         iter,
         SubcommandSpec {
             name: "stats",
-            allow_multiple_inputs: false,
             allow_include_and_qelib1: true,
-            allow_deny_warnings: false,
             allow_format: true,
             allow_output_file: true,
-            allow_sample_options: false,
+            allow_assume_zeroed: true,
             allow_stats_inline: true,
-            allow_decompose_inline_only: false,
             allow_basis: true,
-            allow_phase_loss: false,
-            allow_target: false,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
@@ -658,17 +837,13 @@ where
         iter,
         SubcommandSpec {
             name: "sample",
-            allow_multiple_inputs: false,
             allow_include_and_qelib1: true,
-            allow_deny_warnings: false,
             allow_format: true,
             allow_output_file: true,
             allow_sample_options: true,
-            allow_stats_inline: false,
-            allow_decompose_inline_only: false,
-            allow_basis: false,
-            allow_phase_loss: false,
-            allow_target: false,
+            allow_sim_tuning: true,
+            allow_assume_zeroed: true,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
@@ -682,6 +857,80 @@ where
         shots: parsed.shots,
         seed: parsed.seed,
         method: parsed.method,
+        precision: parsed.precision,
+        threads: parsed.threads,
+        optimize: parsed.optimize,
+        input,
+    }))
+}
+
+fn parse_statevector_args<I>(iter: &mut I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let parsed = parse_subcommand_args(
+        iter,
+        SubcommandSpec {
+            name: "statevector",
+            allow_include_and_qelib1: true,
+            allow_format: true,
+            allow_output_file: true,
+            allow_sim_tuning: true,
+            allow_probabilities: true,
+            allow_assume_zeroed: true,
+            ..SubcommandSpec::default()
+        },
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(Some(HelpTopic::Statevector)));
+    }
+    let input = take_single_input(parsed.inputs, "statevector")?;
+    Ok(Command::Statevector(StatevectorArgs {
+        common: parsed.common,
+        format: parsed.format,
+        output: parsed.output,
+        probabilities: parsed.probabilities,
+        precision: parsed.precision,
+        threads: parsed.threads,
+        optimize: parsed.optimize,
+        input,
+    }))
+}
+
+fn parse_expect_args<I>(iter: &mut I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let parsed = parse_subcommand_args(
+        iter,
+        SubcommandSpec {
+            name: "expect",
+            allow_include_and_qelib1: true,
+            allow_format: true,
+            allow_output_file: true,
+            allow_sim_tuning: true,
+            allow_pauli: true,
+            allow_assume_zeroed: true,
+            ..SubcommandSpec::default()
+        },
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(Some(HelpTopic::Expect)));
+    }
+    if parsed.pauli_terms.is_empty() {
+        return Err(UsageError::message(
+            "missing required `--pauli <TERM>` for `expect`",
+        ));
+    }
+    let input = take_single_input(parsed.inputs, "expect")?;
+    Ok(Command::Expect(ExpectArgs {
+        common: parsed.common,
+        format: parsed.format,
+        output: parsed.output,
+        pauli_terms: parsed.pauli_terms,
+        precision: parsed.precision,
+        threads: parsed.threads,
+        optimize: parsed.optimize,
         input,
     }))
 }
@@ -694,21 +943,18 @@ where
         iter,
         SubcommandSpec {
             name: "normalize",
-            allow_multiple_inputs: false,
-            allow_include_and_qelib1: false,
-            allow_deny_warnings: false,
-            allow_format: false,
             allow_output_file: true,
-            allow_sample_options: false,
-            allow_stats_inline: false,
-            allow_decompose_inline_only: false,
-            allow_basis: false,
-            allow_phase_loss: false,
-            allow_target: false,
+            allow_normalize_check: true,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
         return Ok(Command::Help(Some(HelpTopic::Normalize)));
+    }
+    if parsed.normalize_check && matches!(parsed.output.target, OutputTarget::File(_)) {
+        return Err(UsageError::message(
+            "options `--check` and `--output` cannot be used together",
+        ));
     }
     let input = take_single_input(parsed.inputs, "normalize")?;
     Ok(Command::Normalize(NormalizeArgs {
@@ -716,6 +962,7 @@ where
         preset: parsed.common.frontend.preset,
         color: parsed.common.color,
         quiet: parsed.common.quiet,
+        check: parsed.normalize_check,
         output: parsed.output,
         input,
     }))
@@ -729,17 +976,9 @@ where
         iter,
         SubcommandSpec {
             name: "expand",
-            allow_multiple_inputs: false,
             allow_include_and_qelib1: true,
-            allow_deny_warnings: false,
-            allow_format: false,
             allow_output_file: true,
-            allow_sample_options: false,
-            allow_stats_inline: false,
-            allow_decompose_inline_only: false,
-            allow_basis: false,
-            allow_phase_loss: false,
-            allow_target: false,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
@@ -761,17 +1000,14 @@ where
         iter,
         SubcommandSpec {
             name: "decompose",
-            allow_multiple_inputs: false,
             allow_include_and_qelib1: true,
-            allow_deny_warnings: false,
-            allow_format: false,
             allow_output_file: true,
-            allow_sample_options: false,
-            allow_stats_inline: false,
+            allow_assume_zeroed: true,
             allow_decompose_inline_only: true,
             allow_basis: true,
             allow_phase_loss: true,
             allow_target: true,
+            ..SubcommandSpec::default()
         },
     )?;
     if parsed.help {
@@ -786,6 +1022,38 @@ where
         common: parsed.common,
         mode,
         target: parsed.target,
+        allow_phase_loss: parsed.allow_phase_loss,
+        output: parsed.output,
+        input,
+    }))
+}
+
+fn parse_convert_args<I>(iter: &mut I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let parsed = parse_subcommand_args(
+        iter,
+        SubcommandSpec {
+            name: "convert",
+            allow_include_and_qelib1: true,
+            allow_output_file: true,
+            allow_assume_zeroed: true,
+            allow_phase_loss: true,
+            allow_to: true,
+            ..SubcommandSpec::default()
+        },
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(Some(HelpTopic::Convert)));
+    }
+    let to = parsed.to.ok_or_else(|| {
+        UsageError::message("missing required `--to <qasm2|qasm3>` for `convert`")
+    })?;
+    let input = take_single_input(parsed.inputs, "convert")?;
+    Ok(Command::Convert(ConvertArgs {
+        common: parsed.common,
+        to,
         allow_phase_loss: parsed.allow_phase_loss,
         output: parsed.output,
         input,
@@ -856,12 +1124,19 @@ where
             help: true,
             common: CommonArgs::default(),
             target: TargetChoice::default(),
+            to: None,
             deny_warnings: false,
+            normalize_check: false,
             format: OutputFormat::default(),
             output: OutputArgs::default(),
             shots: DEFAULT_SAMPLE_SHOTS,
             seed: DEFAULT_SAMPLE_SEED,
             method: SampleMethod::default(),
+            precision: Precision::Double,
+            threads: None,
+            optimize: false,
+            probabilities: false,
+            pauli_terms: Vec::new(),
             inline_flag: false,
             basis: None,
             allow_phase_loss: false,
@@ -907,12 +1182,15 @@ where
                 preset: state.preset.unwrap_or_default(),
                 qelib1: state.qelib1.unwrap_or_default(),
                 include_dirs: state.include_dirs,
+                assume_zeroed: state.assume_zeroed,
             },
             color: state.color.unwrap_or_default(),
             quiet: state.quiet,
         },
         target: state.target.unwrap_or_default(),
+        to: state.to,
         deny_warnings: state.deny_warnings,
+        normalize_check: state.normalize_check,
         format: state.format.unwrap_or_default(),
         output: OutputArgs {
             target: output_target,
@@ -921,6 +1199,11 @@ where
         shots: state.shots.unwrap_or(DEFAULT_SAMPLE_SHOTS),
         seed: state.seed.unwrap_or(DEFAULT_SAMPLE_SEED),
         method: state.method.unwrap_or_default(),
+        precision: state.precision.unwrap_or(Precision::Double),
+        threads: state.threads,
+        optimize: state.optimize,
+        probabilities: state.probabilities,
+        pauli_terms: state.pauli_terms,
         inline_flag: state.inline_flag,
         basis: state.basis,
         allow_phase_loss: state.allow_phase_loss,
@@ -1149,6 +1432,98 @@ where
             }
             let val = take_option_value("--method", attached_val, iter)?;
             state.method = Some(parse_method_value(&val)?);
+            Ok(())
+        }
+        "--precision" => {
+            require_supported(spec.allow_sim_tuning, "--precision", spec.name)?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.precision.is_some() {
+                return Err(UsageError::message(
+                    "option `--precision` cannot be specified more than once",
+                ));
+            }
+            let val = take_option_value("--precision", attached_val, iter)?;
+            state.precision = Some(parse_precision_value(&val)?);
+            Ok(())
+        }
+        "--threads" => {
+            require_supported(spec.allow_sim_tuning, "--threads", spec.name)?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.threads.is_some() {
+                return Err(UsageError::message(
+                    "option `--threads` cannot be specified more than once",
+                ));
+            }
+            let val = take_option_value("--threads", attached_val, iter)?;
+            state.threads = Some(parse_threads_value(&val)?);
+            Ok(())
+        }
+        "--optimize" => {
+            require_supported(spec.allow_sim_tuning, "--optimize", spec.name)?;
+            reject_attached_value("--optimize", attached_val.as_deref())?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.optimize {
+                return Err(UsageError::message(
+                    "option `--optimize` cannot be specified more than once",
+                ));
+            }
+            state.optimize = true;
+            Ok(())
+        }
+        "--probabilities" => {
+            require_supported(spec.allow_probabilities, "--probabilities", spec.name)?;
+            reject_attached_value("--probabilities", attached_val.as_deref())?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.probabilities {
+                return Err(UsageError::message(
+                    "option `--probabilities` cannot be specified more than once",
+                ));
+            }
+            state.probabilities = true;
+            Ok(())
+        }
+        "--pauli" => {
+            require_supported(spec.allow_pauli, "--pauli", spec.name)?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            let val = take_option_value("--pauli", attached_val, iter)?;
+            let term = parse_pauli_value(&val)?;
+            state.pauli_terms.push(term);
+            Ok(())
+        }
+        "--assume-zeroed" => {
+            require_supported(spec.allow_assume_zeroed, "--assume-zeroed", spec.name)?;
+            reject_attached_value("--assume-zeroed", attached_val.as_deref())?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.assume_zeroed {
+                return Err(UsageError::message(
+                    "option `--assume-zeroed` cannot be specified more than once",
+                ));
+            }
+            state.assume_zeroed = true;
+            Ok(())
+        }
+        "--check" => {
+            require_supported(spec.allow_normalize_check, "--check", spec.name)?;
+            reject_attached_value("--check", attached_val.as_deref())?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.normalize_check {
+                return Err(UsageError::message(
+                    "option `--check` cannot be specified more than once",
+                ));
+            }
+            state.normalize_check = true;
+            Ok(())
+        }
+        "--to" => {
+            require_supported(spec.allow_to, "--to", spec.name)?;
+            mark_other_option(state.help, &mut state.seen_other_option)?;
+            if state.to.is_some() {
+                return Err(UsageError::message(
+                    "option `--to` cannot be specified more than once",
+                ));
+            }
+            let val = take_option_value("--to", attached_val, iter)?;
+            state.to = Some(parse_to_value(&val)?);
             Ok(())
         }
         other => Err(UsageError::message(format!("unknown option `{other}`"))),
@@ -1418,10 +1793,59 @@ fn parse_seed_value(val: &OsStr) -> Result<u64, UsageError> {
 
 fn parse_method_value(val: &OsStr) -> Result<SampleMethod, UsageError> {
     match val.to_str() {
+        Some("auto") => Ok(SampleMethod::Auto),
         Some("statevector") => Ok(SampleMethod::Statevector),
         Some("stabilizer") => Ok(SampleMethod::Stabilizer),
         _ => Err(UsageError::message(format!(
-            "invalid value `{}` for `--method`: expected `statevector` or `stabilizer`",
+            "invalid value `{}` for `--method`: expected `auto`, `statevector`, or `stabilizer`",
+            format_arg(val)
+        ))),
+    }
+}
+
+fn parse_precision_value(val: &OsStr) -> Result<Precision, UsageError> {
+    match val.to_str() {
+        Some("double") => Ok(Precision::Double),
+        Some("single") => Ok(Precision::Single),
+        _ => Err(UsageError::message(format!(
+            "invalid value `{}` for `--precision`: expected `double` or `single`",
+            format_arg(val)
+        ))),
+    }
+}
+
+fn parse_threads_value(val: &OsStr) -> Result<usize, UsageError> {
+    let Some(text) = val.to_str() else {
+        return Err(UsageError::message(format!(
+            "invalid value `{}` for `--threads`: expected positive integer",
+            format_arg(val)
+        )));
+    };
+    match text.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(UsageError::message(format!(
+            "invalid value `{text}` for `--threads`: expected positive integer"
+        ))),
+    }
+}
+
+fn parse_pauli_value(val: &OsStr) -> Result<PauliTerm, UsageError> {
+    let Some(text) = val.to_str() else {
+        return Err(UsageError::message(format!(
+            "invalid value `{}` for `--pauli`: expected valid UTF-8 Pauli term",
+            format_arg(val)
+        )));
+    };
+    PauliTerm::parse(text)
+        .map_err(|err| UsageError::message(format!("invalid value `{text}` for `--pauli`: {err}")))
+}
+
+fn parse_to_value(val: &OsStr) -> Result<ResolvedLanguage, UsageError> {
+    match val.to_str() {
+        Some("qasm2") => Ok(ResolvedLanguage::Qasm2),
+        Some("qasm3") => Ok(ResolvedLanguage::Qasm3),
+        _ => Err(UsageError::message(format!(
+            "invalid value `{}` for `--to`: expected `qasm2` or `qasm3`",
             format_arg(val)
         ))),
     }
@@ -1631,6 +2055,7 @@ mod tests {
                             PathBuf::from("dir_b"),
                             PathBuf::from("dir_c"),
                         ],
+                        assume_zeroed: false,
                     },
                     color: ColorMode::Never,
                     quiet: true,
@@ -1663,6 +2088,7 @@ mod tests {
                         preset: CompatPreset::Relaxed,
                         qelib1: Qelib1Choice::None,
                         include_dirs: Vec::new(),
+                        assume_zeroed: false,
                     },
                     color: ColorMode::Always,
                     quiet: false,
@@ -1708,6 +2134,9 @@ mod tests {
                 shots: DEFAULT_SAMPLE_SHOTS,
                 seed: DEFAULT_SAMPLE_SEED,
                 method: SampleMethod::Statevector,
+                precision: Precision::Double,
+                threads: None,
+                optimize: false,
                 input: InputSpec::File(PathBuf::from("bell.qasm")),
             }))
         );
@@ -1743,6 +2172,9 @@ mod tests {
                 shots: 4096,
                 seed: u64::MAX,
                 method: SampleMethod::Stabilizer,
+                precision: Precision::Double,
+                threads: None,
+                optimize: false,
                 input: InputSpec::File(PathBuf::from("bell.qasm")),
             }))
         );
@@ -1762,6 +2194,7 @@ mod tests {
                 preset: CompatPreset::Strict,
                 color: ColorMode::Never,
                 quiet: true,
+                check: false,
                 output: OutputArgs {
                     target: OutputTarget::File(PathBuf::from("out.qasm")),
                     force: true,
@@ -1787,6 +2220,7 @@ mod tests {
                         preset: CompatPreset::Relaxed,
                         qelib1: Qelib1Choice::Qiskit,
                         include_dirs: vec![PathBuf::from("gates")],
+                        assume_zeroed: false,
                     },
                     color: ColorMode::Auto,
                     quiet: false,
@@ -2199,7 +2633,7 @@ mod tests {
             parse(&["sample", "--method", "mps", "a.qasm"])
                 .unwrap_err()
                 .to_string()
-                .contains("expected `statevector` or `stabilizer`")
+                .contains("expected `auto`, `statevector`, or `stabilizer`")
         );
 
         assert!(

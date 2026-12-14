@@ -38,7 +38,7 @@ __all__ = [
     "Analysis", "Circuit", "CircuitError", "CircuitStats",
     "Diagnostic", "Label", "Program", "QasmError", "SourceFile",
     "Span", "SyntaxNode", "SyntaxResult", "Token", "TokenStream", "lex", "parse", "walk",
-    "__version__", "analyze", "load", "loads",
+    "__version__", "analyze", "load", "load_circuit", "loads", "loads_circuit",
 ]
 
 _Version = Literal["auto", "2.0", "3.0", "3.1"]
@@ -208,6 +208,30 @@ def load(
         data.decode("utf-8"), version=version, filename=str(root.absolute()),
         source_id=source_id, includes=includes, dynamic_qubit_indices=dynamic_qubit_indices,
     )
+
+
+def loads_circuit(
+    source: str, *, version: _Version = "auto", filename: str = "<input>",
+    source_id: str = "main.qasm", includes: Mapping[str, str] | None = None,
+    dynamic_qubit_indices: bool = False,
+) -> Circuit:
+    """Verify OpenQASM text and lower it directly to a verified Circuit."""
+    return loads(
+        source, version=version, filename=filename, source_id=source_id,
+        includes=includes, dynamic_qubit_indices=dynamic_qubit_indices,
+    ).to_ir()
+
+
+def load_circuit(
+    path: str | PathLike[str], *, version: _Version = "auto",
+    source_id: str = "main.qasm", includes: Mapping[str, str] | None = None,
+    dynamic_qubit_indices: bool = False,
+) -> Circuit:
+    """Read, verify, and lower one UTF-8 OpenQASM file directly to a verified Circuit."""
+    return load(
+        path, version=version, source_id=source_id, includes=includes,
+        dynamic_qubit_indices=dynamic_qubit_indices,
+    ).to_ir()
 
 
 def lex(

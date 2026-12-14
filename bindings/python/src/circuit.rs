@@ -2,10 +2,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyIndexError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyComplex, PyList, PyTuple};
+use qasmkit_common::Diagnostic;
 use qasmkit_ir::{self as ir, DepthEstimate, IrCapabilities as Cap, IrProfile};
+use qasmkit_qasm2 as qasm2;
+use qasmkit_qasm3 as qasm3;
 
 use crate::{Snapshot, sample, stage_error};
 
@@ -117,10 +120,97 @@ impl Circuit {
     ///     CircuitError: If shots is zero or above the limit, the simulator
     ///         cannot execute the circuit, or a resource budget is exhausted.
     ///     OverflowError: If an argument is outside the unsigned 64-bit range.
-    #[pyo3(signature = (*, shots=1024, seed=0))]
-    fn sample(&self, py: Python<'_>, shots: u64, seed: u64) -> PyResult<BTreeMap<String, u64>> {
-        py.detach(|| sample::sample(&self.ir, shots, seed))
+    #[pyo3(signature = (*, shots=1024, seed=0, method="statevector"))]
+    fn sample(
+        &self,
+        py: Python<'_>,
+        shots: u64,
+        seed: u64,
+        method: &str,
+    ) -> PyResult<BTreeMap<String, u64>> {
+        py.detach(|| sample::sample(&self.ir, shots, seed, method))
             .map_err(|ds| stage_error(py, &self.owner, "sample", &ds))
+    }
+
+    /// Evolve a pure-unitary circuit and return its complex statevector amplitudes.
+    #[pyo3(signature = (*, precision="double"))]
+    fn statevector(&self, py: Python<'_>, precision: &str) -> PyResult<Py<PyList>> {
+        let amps = py
+            .detach(|| sample::statevector(&self.ir, precision))
+            .map_err(|ds| stage_error(py, &self.owner, "sample", &ds))?;
+        let items: Vec<_> = amps
+            .into_iter()
+            .map(|(re, im)| PyComplex::from_doubles(py, re, im))
+            .collect();
+        Ok(PyList::new(py, items)?.unbind())
+    }
+
+    /// Evolve a pure-unitary circuit and return computational-basis measurement probabilities.
+    #[pyo3(signature = (*, precision="double"))]
+    fn probabilities(&self, py: Python<'_>, precision: &str) -> PyResult<Vec<f64>> {
+        py.detach(|| sample::probabilities(&self.ir, precision))
+            .map_err(|ds| stage_error(py, &self.owner, "sample", &ds))
+    }
+
+    /// Evaluate the real expectation value of a weighted sum of Pauli product strings
+    /// (for example `["Z0 Z1"]` or `["0.5 X0", "-0.5 Y1"]`).
+    #[pyo3(signature = (terms, *, precision="double"))]
+    fn expectation(&self, py: Python<'_>, terms: Vec<String>, precision: &str) -> PyResult<f64> {
+        py.detach(|| sample::expectation(&self.ir, &terms, precision))
+            .map_err(|ds| stage_error(py, &self.owner, "sample", &ds))
+    }
+
+    /// Inline composite gate definitions, optionally decomposing into `"u,cx"`.
+    #[pyo3(signature = (*, basis=None))]
+    fn inline_gates(&self, py: Python<'_>, basis: Option<&str>) -> PyResult<Self> {
+        let mut opts = ir::InlineOptions::default();
+        match basis {
+            None => {}
+            Some("u,cx") => {
+                opts.basis = ir::InlineBasis::UniversalUCx;
+                opts.allow_opaque = false;
+            }
+            Some(_) => {
+                return Err(PyValueError::new_err("basis must be None or 'u,cx'"));
+            }
+        }
+        let inlined = py
+            .detach(|| self.ir.inline_gates_with(&opts))
+            .map_err(|err| {
+                let mut diags = err.to_diagnostics();
+                if diags.is_empty() {
+                    diags.push(Diagnostic::error(err.to_string()));
+                }
+                stage_error(py, &self.owner, "lower", &diags)
+            })?;
+        Ok(Self {
+            ir: inlined,
+            owner: Arc::clone(&self.owner),
+        })
+    }
+
+    /// Export this circuit to canonical strict OpenQASM 2.0 source text.
+    #[pyo3(signature = (*, allow_phase_loss=false))]
+    fn to_qasm2(&self, py: Python<'_>, allow_phase_loss: bool) -> PyResult<String> {
+        let mut opts = qasm2::FromIrOptions::default();
+        opts.drop_uncontrolled_gphase = allow_phase_loss;
+        py.detach(|| qasm2::emit_ir_with(&self.ir, &opts, &qasm2::EmitOptions::default()))
+            .map_err(|err| {
+                let diags = vec![Diagnostic::error(err.to_string())];
+                stage_error(py, &self.owner, "lower", &diags)
+            })
+    }
+
+    /// Export this circuit to canonical OpenQASM 3.0 source text.
+    #[pyo3(signature = (*, reset_to_zero=true))]
+    fn to_qasm3(&self, py: Python<'_>, reset_to_zero: bool) -> PyResult<String> {
+        let opts = if reset_to_zero {
+            qasm3::LiftOptions::reset_to_zero()
+        } else {
+            qasm3::LiftOptions::default()
+        };
+        py.detach(|| qasm3::from_ir_with_options(&self.ir, &opts))
+            .map_err(|diag| stage_error(py, &self.owner, "lower", &[diag]))
     }
 }
 

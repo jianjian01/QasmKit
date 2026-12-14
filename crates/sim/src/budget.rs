@@ -83,6 +83,58 @@ impl Default for CompileOptions {
     }
 }
 
+impl CompileOptions {
+    /// Returns options with all safe opt-in simulator optimizations enabled
+    /// (`fusion`, `cache_prefix`, `stabilizer_joint`, `compress_qubits`, and
+    /// `split_components`), keeping double precision.
+    pub fn fast() -> Self {
+        Self {
+            fusion: true,
+            cache_prefix: true,
+            stabilizer_joint: true,
+            compress_qubits: true,
+            split_components: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets amplitude storage precision.
+    pub fn with_precision(mut self, precision: Precision) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    /// Enables or disables adjacent gate fusion.
+    pub fn with_fusion(mut self, enabled: bool) -> Self {
+        self.fusion = enabled;
+        self
+    }
+
+    /// Enables or disables deterministic prefix state caching.
+    pub fn with_cache_prefix(mut self, enabled: bool) -> Self {
+        self.cache_prefix = enabled;
+        self
+    }
+
+    /// Enables or disables shared Clifford stabilizer projection for terminal measurements.
+    pub fn with_stabilizer_joint(mut self, enabled: bool) -> Self {
+        self.stabilizer_joint = enabled;
+        self
+    }
+
+    /// Enables or disables qubit compression for classical sampling plans.
+    pub fn with_compress_qubits(mut self, enabled: bool) -> Self {
+        self.compress_qubits = enabled;
+        self
+    }
+
+    /// Enables or disables independent sampling of disconnected static components.
+    pub fn with_split_components(mut self, enabled: bool) -> Self {
+        self.split_components = enabled;
+        self
+    }
+}
+
 /// Per-request resource ceilings enforced before allocation and execution.
 ///
 /// All applicable limits must hold simultaneously. When executing a compiled
@@ -121,6 +173,36 @@ impl Default for ResourceLimits {
     }
 }
 impl ResourceLimits {
+    /// Sets the maximum number of concurrent execution threads (including the caller).
+    pub const fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads;
+        self
+    }
+
+    /// Sets the peak managed memory ceiling in bytes.
+    pub const fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the maximum number of sampling shots per call.
+    pub const fn with_max_shots(mut self, max_shots: u64) -> Self {
+        self.max_shots = max_shots;
+        self
+    }
+
+    /// Sets the maximum returned output size in bytes.
+    pub const fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+
+    /// Sets the maximum estimated execution work units.
+    pub const fn with_max_execution_work(mut self, max_execution_work: u64) -> Self {
+        self.max_execution_work = max_execution_work;
+        self
+    }
+
     pub(crate) fn intersect(self, rhs: Self) -> Self {
         Self {
             max_threads: self.max_threads.min(rhs.max_threads),

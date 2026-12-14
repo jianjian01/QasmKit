@@ -69,9 +69,12 @@ where
         Command::Check(check_args) => commands::check::execute(&check_args, ctx),
         Command::Stats(stats_args) => commands::stats::execute(&stats_args, ctx),
         Command::Sample(sample_args) => commands::sample::execute(&sample_args, ctx),
+        Command::Statevector(sv_args) => commands::statevector::execute(&sv_args, ctx),
+        Command::Expect(expect_args) => commands::expect::execute(&expect_args, ctx),
         Command::Normalize(normalize_args) => commands::normalize::execute(&normalize_args, ctx),
         Command::Expand(expand_args) => commands::expand::execute(&expand_args, ctx),
         Command::Decompose(decompose_args) => commands::decompose::execute(&decompose_args, ctx),
+        Command::Convert(convert_args) => commands::convert::execute(&convert_args, ctx),
     }
 }
 
@@ -157,6 +160,119 @@ mod tests {
             String::from_utf8(stdout).expect("utf-8 stdout"),
             String::from_utf8(stderr).expect("utf-8 stderr"),
         )
+    }
+
+    #[test]
+    fn ergonomic_subcommands_convert_statevector_expect_and_normalize_check() {
+        let bell_q2 =
+            "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\nh q[0];\ncx q[0], q[1];\n";
+
+        // convert qasm2 -> qasm3
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = RunContext {
+            stdin: &mut bell_q2.as_bytes(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stderr_is_terminal: false,
+            no_color: true,
+            limits: Default::default(),
+        };
+        assert_eq!(
+            run(
+                ["convert", "--to", "qasm3", "-"]
+                    .into_iter()
+                    .map(Into::into),
+                &mut ctx
+            ),
+            ExitStatus::Ok
+        );
+        let q3_text = String::from_utf8(stdout).unwrap();
+        assert!(q3_text.starts_with("OPENQASM 3.0;"));
+
+        // statevector --probabilities --format json
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = RunContext {
+            stdin: &mut bell_q2.as_bytes(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stderr_is_terminal: false,
+            no_color: true,
+            limits: Default::default(),
+        };
+        assert_eq!(
+            run(
+                ["statevector", "--probabilities", "--format", "json", "-"]
+                    .into_iter()
+                    .map(Into::into),
+                &mut ctx,
+            ),
+            ExitStatus::Ok
+        );
+        let sv_json = String::from_utf8(stdout).unwrap();
+        assert!(sv_json.contains("\"probabilities\""));
+
+        // expect --pauli "Z0 Z1" with --assume-zeroed on QASM 3 without reset
+        let bell_q3 =
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n";
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = RunContext {
+            stdin: &mut bell_q3.as_bytes(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stderr_is_terminal: false,
+            no_color: true,
+            limits: Default::default(),
+        };
+        assert_eq!(
+            run(
+                ["expect", "--assume-zeroed", "--pauli", "Z0 Z1", "-"]
+                    .into_iter()
+                    .map(Into::into),
+                &mut ctx,
+            ),
+            ExitStatus::Ok
+        );
+        let exp_text = String::from_utf8(stdout).unwrap();
+        assert!(exp_text.contains("expectation: 1.000000000000"));
+
+        // fmt --check fails on non-normalized input and succeeds on normalized input
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = RunContext {
+            stdin: &mut "qreg q[1];".as_bytes(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stderr_is_terminal: false,
+            no_color: true,
+            limits: Default::default(),
+        };
+        assert_eq!(
+            run(
+                ["fmt", "--check", "-"].into_iter().map(Into::into),
+                &mut ctx
+            ),
+            ExitStatus::Processing
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = RunContext {
+            stdin: &mut "OPENQASM 2.0;\nqreg q[1];\n".as_bytes(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stderr_is_terminal: false,
+            no_color: true,
+            limits: Default::default(),
+        };
+        assert_eq!(
+            run(
+                ["fmt", "--check", "-"].into_iter().map(Into::into),
+                &mut ctx
+            ),
+            ExitStatus::Ok
+        );
     }
 
     #[test]

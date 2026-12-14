@@ -224,25 +224,36 @@ pub fn execute(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
 fn run_sample(
     args: &SampleArgs,
     ir: &VerifiedIr,
-    limits: ResourceLimits,
+    mut limits: ResourceLimits,
 ) -> Result<SampleResult, SimError> {
-    let output_kind = match args.method {
-        SampleMethod::Statevector => OutputKind::Samples,
-        SampleMethod::Stabilizer => OutputKind::StabilizerSamples,
+    let mut options = if args.optimize {
+        CompileOptions::fast()
+    } else {
+        CompileOptions::default()
     };
-    let mut options = CompileOptions::default();
+    options.precision = args.precision;
     options.compress_qubits = true;
     // Static statevector plans can sample disconnected components with independent RNG streams.
     options.split_components = true;
+    if let Some(threads) = args.threads {
+        limits.max_threads = threads;
+    }
     let sim = Simulator::new(options, limits);
-    let plan = sim.compile(ir, output_kind)?;
 
-    let mut run_opts = RunOptions::default();
-    run_opts.shots = args.shots;
-    run_opts.seed = args.seed;
-    run_opts.memory = false;
-    sim.estimate_run_resources(&plan, &run_opts)?.check()?;
-    sim.run(&plan, &run_opts)
+    let run_opts = RunOptions::new(args.shots).with_seed(args.seed);
+    match args.method {
+        SampleMethod::Auto => sim.sample_auto(ir, &run_opts),
+        SampleMethod::Statevector => {
+            let plan = sim.compile(ir, OutputKind::Samples)?;
+            sim.estimate_run_resources(&plan, &run_opts)?.check()?;
+            sim.run(&plan, &run_opts)
+        }
+        SampleMethod::Stabilizer => {
+            let plan = sim.compile(ir, OutputKind::StabilizerSamples)?;
+            sim.estimate_run_resources(&plan, &run_opts)?.check()?;
+            sim.run(&plan, &run_opts)
+        }
+    }
 }
 
 fn execute_text(args: &SampleArgs, ctx: &mut RunContext<'_>) -> ExitStatus {
