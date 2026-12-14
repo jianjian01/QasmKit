@@ -1,0 +1,117 @@
+name: Python wheel verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.91.0 --profile minimal
+      - run: cargo +1.91.0 test --locked -p qasmkit-python
+      - run: cargo clippy --locked -p qasmkit-python --all-targets -- -D warnings
+
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.symlinks false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build the wheel
+        working-directory: bindings/python
+        run: |
+          python -m pip install maturin==1.13.3
+          python build_dist.py build --release --locked -i python --out dist
+      - run: git diff --exit-code -- bindings/python
+      - name: Verify the installed wheel outside the checkout
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          binding = Path("bindings/python").resolve()
+          wheel, = (binding / "dist").glob("*.whl")
+          assert "-cp311-abi3-" in wheel.name
+          if sys.platform == "linux":
+              assert "manylinux" in wheel.name, wheel.name
+          with zipfile.ZipFile(wheel) as archive:
+              assert not any("__pycache__" in path for path in archive.namelist())
+              for name, source in [
+                  ("LICENSE", Path("LICENSE")),
+                  ("LICENSE-UNICODE", Path("crates/qasm3/src/lexer/LICENSE-UNICODE")),
+              ]:
+                  entry, = [p for p in archive.namelist() if p.endswith("/licenses/" + name)]
+                  assert archive.read(entry) == source.read_bytes(), name
+          with tempfile.TemporaryDirectory() as work:
+              def run(*args):
+                  subprocess.run([sys.executable, "-I", "-m", *args], cwd=work, check=True)
+
+              run("pip", "install", "--no-index", wheel)
+              run("unittest", "discover", "-s", binding / "tests")
+              run("pip", "install", "mypy==1.18.2")
+              run("mypy", "--strict", binding / "tests/typed_usage.py")
+              run("mypy", "--strict", binding / "python/qasmkit")
+      - name: Rebuild and test the source distribution offline
+        if: runner.os == 'Linux'
+        working-directory: bindings/python
+        run: |
+          python build_dist.py sdist --out dist
+          cp dist/*.tar.gz "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          tar -xzf qasmkit-*.tar.gz
+          cd qasmkit-*/
+          CARGO_NET_OFFLINE=true python -m pip wheel --no-index --no-build-isolation --no-deps --wheel-dir rebuilt .
+          python -m pip install --no-index --force-reinstall rebuilt/*.whl
+          python -I -m unittest discover -s bindings/python/tests
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qasmkit-${{ matrix.os }}
+          path: bindings/python/dist/*
+          if-no-files-found: error
+
+  compatibility:
+    needs: wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-2022]
+        python: ['3.12', '3.13', '3.14', '3.15']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.symlinks false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: qasmkit-${{ matrix.os }}
+          path: dist
+      - name: Install the same abi3 wheel and run the full suite
+        run: |
+          python -m pip install --no-index --find-links dist --only-binary=:all: qasmkit
+          python -I -m unittest discover -s bindings/python/tests
+          python -I bindings/python/tests/typed_usage.py

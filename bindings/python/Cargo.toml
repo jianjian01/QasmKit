@@ -1,0 +1,21 @@
+[package]
+name = "qasmkit-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python bindings for QasmKit OpenQASM analysis"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3.workspace = true
+qasmkit-common.workspace = true
+qasmkit-qasm2.workspace = true
+qasmkit-qasm3.workspace = true
+qasmkit-ir.workspace = true
+qasmkit-sim.workspace = true

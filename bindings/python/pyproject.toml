@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin==1.13.3"]
+build-backend = "maturin"
+
+[project]
+name = "qasmkit"
+dynamic = ["version"]
+requires-python = ">=3.11"
+description = "Tokenize, parse, analyze, edit and simulate OpenQASM 2.0, 3.0 and 3.1"
+keywords = ["openqasm", "parser", "quantum", "compiler"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Compilers",
+]
+license = "Apache-2.0"
+readme = "python.md"
+license-files = ["LICENSE", "LICENSE-UNICODE"]
+
+[project.urls]
+Repository = "https://github.com/jianjian01/QasmKit"
+
+[tool.maturin]
+python-source = "python"
+module-name = "qasmkit._native"
+exclude = ["build_dist.py", "**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
