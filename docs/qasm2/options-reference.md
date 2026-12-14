@@ -8,7 +8,7 @@
 
 控制词法分析与语法分析。`ParseOptions::default()` 等价于 `ParseOptions::relaxed()`。
 
-| 字段 | 类型 | `relaxed()`（默认） | `strict()` | 禁用时触发 | 说明 |
+| 字段 | 类型 | `relaxed()`（默认） | `strict()` | 关联诊断码 | 说明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | `allow_missing_version` | `bool` | `true` | `false` | `Q2P001` | 允许主程序省略 `OPENQASM 2.0;` 头 |
 | `allow_integer_version` | `bool` | `true` | `false` | `Q2P002` | 允许整数版本号 `OPENQASM 2;` |
@@ -19,8 +19,11 @@
 | `allow_unary_plus` | `bool` | `true` | `false` | `Q2P015` | 允许前缀一元加号 `+expr` |
 | `allow_empty_barrier` | `bool` | `true` | `false` | `Q2P008` | 允许顶层与门体内的无参 `barrier;` |
 | `allow_single_quoted_include` | `bool` | `true` | `false` | `Q2L005` | 允许单引号 `include 'qelib1.inc';` |
+| `max_tokens` | `usize` | `usize::MAX` | `usize::MAX` | `Q2L010` | 扫描的 token 数上限，含注释，不含空白和 EOF。一站式分析中，根文件与新扫描的引入文件共享额度 |
 | `max_expr_depth` | `u32` | `256` | `256` | `Q2P014` | 单个表达式的最大实际树深（解析、`Clone`、`PartialEq` 递归深度受此保护，面对不可信输入请勿随意调成极大值） |
 | `max_expr_nodes` | `usize` | `4_096` | `4_096` | `Q2P014` | 单个表达式的最大 AST 节点数 |
+
+用 `ParseOptions::strict().with_max_tokens(100_000)` 可在严格语法下限制扫描量。超限时丢弃当前文件的扫描结果，详见[诊断与错误恢复](./diagnostics-and-tooling.md#2-编辑器实时解析错误恢复与部分-ast)。
 
 ---
 

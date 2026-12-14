@@ -50,19 +50,39 @@ QasmKit 内置两套权威上游 `qelib1.inc` 预设，避免外部用户混淆�
 
 ## 4. `emit_resolved` 重分析时的选项对齐
 
-`emit_resolved` 生成的源码保证通过 `ParseOptions::strict()`。如果你要对导出后的源码重新做语义分析并期望零错误通过，注意以下几项选项需与初次分析保持一致：
+在[输出大小与表达式预算](./building-and-emitting.md#3-严格输出契约与最小括号化)内，`emit_resolved` 成功生成的源码可以通过严格语法解析。严格分析还会检查寄存器宽度等语义规则。例如，默认分析允许零长度寄存器，导出时会保留这个宽度。
+
+```rust
+use qasmkit::common::NoopIncludeResolver;
+use qasmkit::qasm2::{self, AnalyzeOptions, EmitOptions, ParseOptions};
+
+let input = qasm2::analyze("input.qasm", "qreg q[0];");
+let text = qasm2::emit_resolved(input.verified().unwrap(), &EmitOptions::default()).unwrap();
+assert!(!qasm2::parse_with_options(&text, &ParseOptions::strict()).has_errors());
+
+let mut opts = AnalyzeOptions::strict();
+let out = qasm2::analyze_with_options("output.qasm", &text, &NoopIncludeResolver, &opts);
+assert!(out.verified().is_none());
+assert!(out.diagnostics().iter().any(|d| d.code.as_deref() == Some("Q2S006")));
+
+opts.semantic.allow_zero_length_register = true;
+let out = qasm2::analyze_with_options("output.qasm", &text, &NoopIncludeResolver, &opts);
+assert!(out.verified().is_some());
+```
+
+重分析时，按目标环境检查以下语义选项。
 
 1. **零长度寄存器**：若原程序含 `qreg q[0];`，重分析时 `allow_zero_length_register` 需为 `true`。
 2. **自定义内建门**：在 `CustomBuiltinEmit::Omit` 模式下，重分析时需传入相同的 `SemanticOptions::custom_gates`（使用 `CustomBuiltinEmit::EmitOpaque` 则自包含，无需再传）。
 3. **三项策略开关**：若原程序因放宽 `duplicate_barrier_qubit`、`impossible_if_condition` 或 `non_finite_expr` 而通过验证，重分析时也需保持对应策略不更严。
-4. **门形参遮蔽**：由于 `emit_resolved` 会将所有 `qreg`/`creg` 声明提前到 `gate` 之前，若原程序包含 `qelib1.inc` 的 `cu3` 等门，保持默认的 `allow_gate_param_shadowing = true` 即可零错误重分析。
+4. **门形参遮蔽**：`allow_gate_param_shadowing` 默认允许形参与先前声明的全局门同名。关闭后，`qelib1.inc` 中 `cu3` 的形参 `t` 会遮蔽门 `t`，触发 `Q2S009`。
 
 ---
 
 ## 5. 资源预算与平台边界
 
 - **寄存器宽度与下标**：当前语义层使用宿主 `usize` 表示寄存器宽度与下标；超宽寄存器（超过 `usize::MAX`）触发 `Q2S005` / `Q2S007`。在 32 位目标（含 `wasm32`）上超过 `u32::MAX` 的寄存器宽度会被拒绝。
-- **单文件上限**：`SourceMap` 与词法器限制单文件不超过 `u32::MAX` 字节（4 GiB），超限返回 `SourceTooLargeError` / `Q2L009`。
+- **单文件上限**：`SourceMap` 与词法器限制单文件不超过 `u32::MAX` 字节（4 GiB 减 1 字节），超限返回 `SourceTooLargeError` / `Q2L009`。
 - **递归深度说明**：`Expr`、`ResolvedConstExpr`、`GateExpr` 的 `Drop` 以及 `emit` 均为迭代实现；解析、`Clone`、`PartialEq` 与语义表达式遍历仍受 `ParseOptions::max_expr_depth`（默认 `256`）保护。面对不可信输入请保持合理的深度上限。
 
 ---

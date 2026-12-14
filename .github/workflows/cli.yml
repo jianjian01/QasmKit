@@ -24,6 +24,7 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --workspace --release
           cargo doc --locked --workspace --no-deps
+          python3 scripts/verify-doc-examples.py
           rustup target add wasm32-unknown-unknown
           cargo check --locked --target wasm32-unknown-unknown -p qasmkit -p qasmkit-sim
           cargo fetch --locked

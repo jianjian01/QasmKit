@@ -49,7 +49,7 @@ assert!(report.contains("error[Q2S014]"));
 
 ## 2. 编辑器实时解析：错误恢复与部分 AST
 
-用户编辑代码时，源码常常是不完整的（缺少分号、括号未闭合、门名刚打一半）。直接调用单阶段入口 `lex*` 或 `parse*` 即可在毫秒级完成扫描，**不会 `panic!`**，并尽可能恢复后续语句：
+用户编辑代码时，源码常常是不完整的（缺少分号、括号未闭合、门名刚打一半）。只需要高亮时可调用 `lex`。需要语法树时，`parse` 会在遇到语法错误后尽量恢复后续语句。
 
 ```rust
 use qasmkit::qasm2::{self, Stmt};
@@ -69,6 +69,10 @@ assert_eq!(parsed.comments.len(), 1);
 assert_eq!(parsed.comments[0].text, "// 正在编辑的电路");
 assert!(parsed.program.statements.iter().any(|s| matches!(s, Stmt::QOp(_))));
 ```
+
+编辑器可用 `lex_limited` 或 `parse_with_tokens_limited` 限制保留的诊断数（`NonZeroUsize`），达到上限后仍会继续扫描和恢复。完整分析入口 `analyze_with_root_id_limited` 分别限制根文件的词法与语法诊断总数、展开阶段诊断数和语义诊断数。展开阶段还受 `ExpandOptions::max_diagnostics` 限制。
+
+若要限制扫描量，请设置 `ParseOptions::max_tokens`。超限时，`Q2L010` 指向第一个超出额度的 token 起点。该文件的 token 流只剩 EOF，注释和语句均为空。此时不能把结果当作已解析的源码前缀。
 
 - 解析头文件（无 `OPENQASM` 版本头）时使用 `qasm2::parse_include` / `parse_include_with_options`。
 - 完整分析模式下，即使源码报错导致 `out.verified()` 为 `None`，仍可通过 `out.partial_program()` 获取已成功解析的寄存器、门定义与操作，以及 `out.include_edges()` 获取跳转目标文件关系。

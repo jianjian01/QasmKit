@@ -1,10 +1,10 @@
 # QasmKit 命令行指南
 
-`qasmkit-cli` 提供可执行文件 `qasmkit`，可在终端和 CI 中处理 **OpenQASM 2.0**。显式声明 OpenQASM 3.x 的程序会收到版本诊断。文件扩展名不影响前端选择。
+用 `qasmkit` 可以在终端检查 OpenQASM 2.0、3.0 和 3.1 文件，也可以在 CI 中读取诊断、统计信息和采样结果。先用 `check` 确认前端能处理输入，再用需要的命令转换源码或操作电路。
 
 ## 从源码安装
 
-使用支持 Rust 2024 edition 的工具链，在仓库根目录运行以下命令。安装后确保 Cargo 的二进制目录在 `PATH` 中。
+使用 Rust 1.91 或更新版本，在仓库根目录运行以下命令。安装后确保 Cargo 的二进制目录在 `PATH` 中。
 
 ```sh
 cargo install --locked --path crates/cli
@@ -13,11 +13,13 @@ qasmkit --help
 qasmkit sample --help
 ```
 
-也可在仓库中直接运行 `cargo run -p qasmkit-cli -- --help`。Unix 上 CLI 使用 `rustix` 处理文件访问。Rust 库仍然只依赖标准库和工作区内的库。这里介绍源码安装，尚未发布 crates.io 安装包。
+也可以在仓库中直接运行 `cargo run --locked -p qasmkit-cli -- --help`，或者把 `--help` 换成要执行的子命令和参数。
 
 ## 用 Bell 电路试跑六个命令
 
 在空目录中将以下内容保存为 `bell.qasm`。标准门库已内嵌。
+
+<!-- verify-cli: bell.qasm -->
 
 ```qasm
 OPENQASM 2.0;
@@ -37,15 +39,42 @@ qasmkit normalize bell.qasm -o canonical.qasm
 qasmkit expand bell.qasm | qasmkit check --strict -
 qasmkit decompose bell.qasm --basis u,cx -o basis.qasm
 qasmkit stats basis.qasm --format json
+qasmkit decompose bell.qasm --target qasm3 | qasmkit check --strict -
 ```
 
 检查成功且无警告时终端保持安静。原电路有两个量子位、两个经典位、一个单比特门、一个双比特门和两次测量，逻辑深度为 3。采样结果只会出现 `00` 和 `11`，次数之和为 4096。使用管道时，在支持的 shell 中启用 `set -o pipefail` 可检测上游失败。
 
+## 在 OpenQASM 3 中用测量结果控制后续门
+
+将下面的程序保存为 `feedback.qasm`。第一条 `reset` 给出了转换所需的初始状态。首次测量得到 `1` 时，条件门把量子位翻回 `0`，所以最终只会读到 `0`。
+
+<!-- verify-cli: feedback.qasm -->
+
+```qasm
+OPENQASM 3.1;
+include "stdgates.inc";
+qubit q;
+reset q;
+h q;
+bit c = measure q;
+if (c == 1) { x q; }
+c = measure q;
+```
+
+```sh
+qasmkit check --strict feedback.qasm
+qasmkit stats --format json feedback.qasm
+qasmkit sample feedback.qasm --shots 32 --seed 42
+```
+
+这段程序的统计类别是 `dynamic_feedback`。如果删掉开头的 `reset`，`check` 仍可通过，`stats` 和 `sample` 会在转 IR 时报告 `Q3C002`。循环、时序、校准等超出电路子集的构造会由转换阶段报告 `Q3C001`。支持的反馈条件和初始化规则见 [QASM 3 与 IR 双向转换](qasm3/ir-conversion.md)。
+
 ## 输入和输出
 
 - 每条命令接受一个 UTF-8 普通文件路径或 `-`（标准输入）。只有 `check` 接受多个输入，按给定顺序独立检查，最多使用一次 `-`。用 `--` 结束选项解析。
-- 默认 `--relaxed` 允许缺少版本头等扩展，`--strict` 要求严格语法。两者互斥，详见[兼容性说明](qasm2/compatibility.md)。
-- 除 `normalize` 外，使用 `--qelib1 spec`（默认，论文版）或 `--qelib1 qiskit`（传统扩展版）时，内嵌 `qelib1.inc` 优先。`--qelib1 none` 关闭内嵌库，仍允许加载磁盘同名文件。
+- 默认 `--lang auto` 根据文件头选择前端，缺少版本头时按 QASM 2 处理。输入是无版本头的 QASM 3 时，使用 `--lang qasm3`。文件扩展名不参与方言选择。
+- QASM 2 的 `--relaxed`（默认）和 `--strict` 使用不同的解析与语义预设。QASM 3 的 `--strict` 要求根文件有版本头。用 `--lang qasm3` 处理无头文本时，默认按 3.0 解析。参阅 [QASM 2 兼容性](qasm2/compatibility.md)和 [QASM 3 配置参考](qasm3/options-reference.md)。
+- 做完整分析时，两种方言均优先使用各自的内嵌标准库。QASM 2 可用 `--qelib1 spec`（默认）、`--qelib1 qiskit` 或 `--qelib1 none` 选择论文版、传统扩展版或仅查磁盘。QASM 3 使用内嵌的 `stdgates.inc`。
 - 磁盘 include 只接受相对路径。先查发起引用的文件所在目录，再按顺序查找可重复的 `-I DIR`（`--include-dir DIR`）。相对目录基于工作目录。标准输入没有默认搜索目录，可使用 `qasmkit check -I . - < bell.qasm`。规范化后的目标须在根文件目录或显式搜索目录内，包括符号链接指向的目标。目录限制不能替代操作系统沙箱。
 - 结果默认写到 stdout，文本诊断写到 stderr。`--color auto|always|never` 控制诊断颜色。`--quiet` 隐藏汇总和辅助提示，保留诊断和命令结果。
 - 除 `check` 外，可用 `-o PATH`（`--output PATH`）新建结果文件，`-o -` 指向 stdout。仅对文件输出可指定 `-f`（`--force`）替换已有普通文件。不可原地修改根输入，也不能覆盖符号链接。即使指定了 `-o`，`stats` 和 `sample` 的 JSON 失败报告仍写到 stdout，保留原文件。
@@ -61,12 +90,14 @@ qasmkit stats basis.qasm --format json
 | `stats` | 将验证后的程序转为 IR，默认按调用计数（`calls`）。`--inline` 展开复合门并保留标准门与 opaque 门。`--basis u,cx` 分解为 U、CX 和全局相位，拒绝残留 opaque 调用。两种选项互斥。 |
 | `sample` | 在 CPU 上进行理想采样，返回经典位串计数和执行信息。 |
 | `normalize` | 只解析根文件，保留 include 指令和原相对路径。成功不保证语义有效。移动输出文件后需确保引用仍可解析。 |
-| `expand` | 分析完整程序并生成自包含源码，适合交付给只接收一个文件的工具。宽松语法下的空 `barrier;` 需要此命令解析作用目标，直接规范化会失败。 |
-| `decompose` | 默认 `--inline-only`，保留标准门和 opaque 门。导出时可能重新生成门定义。互斥选项 `--basis u,cx` 限定目标基集，拒绝残留 opaque 调用。 |
+| `expand` | 分析完整程序并展开自定义包含文件。QASM 3 保留内嵌标准库的 `include "stdgates.inc";`。处理 QASM 2 宽松语法中的空 `barrier;` 时，由此命令解析作用目标。 |
+| `decompose` | 默认 `--inline-only`，保留标准门和 opaque 门，再按目标方言的规则导出。`--basis u,cx` 限定目标基集并拒绝残留 opaque 调用。`--target auto\|qasm2\|qasm3` 选择输出方言，默认跟随输入。 |
+
+`check` 和 `expand` 使用前端分析结果，`normalize` 只需要根文件的 AST。`stats`、`sample` 和 `decompose` 还要转换为 IR，随后分别满足统计、采样后端或目标方言的要求。
 
 `stats` 统计广播展开后的可达操作。无控 `gphase` 计入门计数和操作总数，不计入单、双或多量子位门数。动态深度显示为 `dynamic`。逻辑深度不代表硬件耗时。
 
-`decompose` 遇到 OpenQASM 2 无法表示的残余全局相位时默认失败。仅当接受相位损失时使用 `--allow-phase-loss`，它允许丢弃无控残余全局相位，逐项报告 `LQ2W001`，即使使用 `--quiet` 也会保留警告。以后对门体添加控制时，丢失的相位可能影响相对相位。见[转换边界](qasm2/ir-conversion.md)。
+用 `decompose bell.qasm --target qasm3` 转换到 OpenQASM 3.0 时，CLI 生成显式复位以维持 QASM 2 的初始状态约定。QASM 3 输入导回 QASM 3 时保留 3.0 或 3.1 版本。目标为 QASM 2 时，无法表示的残余全局相位默认导致失败。若能接受相位损失，可指定 `--allow-phase-loss`。每项被丢弃的无控全局相位都会产生 `LQ2W001`，`--quiet` 也会保留这类警告。给门体加控制时，相位损失可能改变相对相位。见 [QASM 2 转换指南](qasm2/ir-conversion.md)。
 
 ### 采样和复现
 
@@ -103,9 +134,13 @@ CLI 启用活跃量子位压缩，并为静态态向量采样启用独立连通�
 | 退出码 | 含义 | 示例 |
 |---|---|---|
 | 0 | 成功 | 检查通过、生成成功、帮助、版本 |
-| 1 | 输入内容或处理失败 | 无效 UTF-8、语法或语义错误、include 解析失败、警告升级、相位无法表示、后端不支持 |
+| 1 | 输入内容或处理失败 | 无效 UTF-8、语法或语义错误、QASM 3 字面量超限（`Q3R002`）、include 解析失败、相位无法表示、后端不支持 |
 | 2 | 参数错误 | 缺少输入、选项冲突、`--shots 0`、数字超出 u64 |
 | 3 | 主机 I/O 失败 | 根文件不存在、输出文件已存在、管道写入失败 |
 | 4 | 可识别的资源或分配限制 | 输入过大、展开超限、`--shots 1000001` |
 
-多文件 `check` 在单项失败后继续处理，按 4、3、1、0 的优先级汇总。输出写入失败返回 3。每个根输入最多 64 MiB，磁盘 include 累计另限 64 MiB（含解码失败和中途读取失败时已读的字节），最大嵌套深度 64。IR 展开和内联各限 100 万条操作。QASM 和 JSON 结果各限 64 MiB。各阶段独立计量，仿真还受[内存和执行预算](sim.md)约束。
+多文件 `check` 在单项失败后继续处理，按 4、3、1、0 的优先级汇总。输出写入失败返回 3。
+
+- 每个根输入最多 64 MiB。磁盘包含文件累计另限 64 MiB，计入解码或读取中途失败时已读的字节。QASM 2 的包含深度上限为 64，QASM 3 为 32。两套前端还分别限制展开规模，QASM 3 也保留单文件 token 等预算。
+- IR 转换和内联的指令上限各为 100 万条。采样还受[仿真预算](sim.md)约束。
+- CLI 的结果输出上限为 64 MiB。`normalize` 和 `expand` 输出 QASM 3 时，还须满足生成器用于重解析校验的 4 MiB 上限。相关字段见 [QASM 3 配置参考](qasm3/options-reference.md#4-emitoptions)。

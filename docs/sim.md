@@ -4,7 +4,7 @@
 
 - **纯酉态向量演化**：单精度（`f32`）与双精度（`f64`），保留完整全局相位。
 - **Pauli 期望值计算**：无抽样误差的确定性归约，支持单计划与批量并行求值。
-- **静态与动态测量采样**：静态电路一次演化多次抽样；含中途测量、`reset` 或 `if` 经典反馈的电路按独立轨迹执行。
+- **静态与动态测量采样**：静态电路一次演化多次抽样；含中途测量、有效复位或经典反馈的动态电路按独立轨迹执行。
 - **大宽度 Clifford 稳定子采样**：基于紧凑 tableau 支持上百量子位 Clifford 电路的精确采样。
 - **参数扫描与显式资源预算**：原地更新静态标准门参数，所有路径均可在分配前预估并校验内存、输出和工作量上限。
 
@@ -14,23 +14,21 @@
 
 ## 1. 添加依赖与整体流程
 
-在 `Cargo.toml` 中添加 `qasmkit-sim`（若同时从 OpenQASM 2 源码导入，一并添加 `qasmkit`；若直接构造 IR，可改为依赖 `qasmkit-common` 和 `qasmkit-ir`）：
+在 `Cargo.toml` 中添加 `qasmkit-sim`（若同时从 OpenQASM 2 或 3 源码导入，一并添加 `qasmkit`；若直接构造 IR，可改为依赖 `qasmkit-common` 和 `qasmkit-ir`）：
 
 ```toml
 [dependencies]
 qasmkit = { path = "/path/to/qasmkit" }
 qasmkit-sim = { path = "/path/to/qasmkit/crates/sim" }
-
-# 或通过 Git 仓库引入（Cargo 会自动定位 workspace 成员）：
-# qasmkit = { git = "https://github.com/jianjian01/qasmkit" }
-# qasmkit-sim = { git = "https://github.com/jianjian01/qasmkit" }
 ```
+
+将示例里的路径替换为本地源码检出位置。项目的 Rust 版本要求见 [Rust 快速上手](./getting-started.md)。
 
 典型执行流程如下：
 
 ```text
-OpenQASM 2 源码 / IrBuilder
-  │  qasm2::analyze → to_ir  或  IrBuilder::build_verified
+OpenQASM 2 / OpenQASM 3 源码 / IrBuilder
+  │  qasm2::analyze → to_ir  /  qasm3::analyze → to_ir  /  IrBuilder::build_verified
   ▼
 VerifiedIr（不可变已校验电路）
   │  Simulator::compile(ir, OutputKind)
@@ -52,9 +50,9 @@ evolve / evolve_single / run / expectation / expectation_batch
 
 ---
 
-## 2. 端到端快速上手：从 OpenQASM 2 到采样
+## 2. 从 OpenQASM 源码到采样
 
-OpenQASM 2 源码经前端校验并转为 `VerifiedIr` 后，可直接交给 `Simulator` 编译并采样（OpenQASM 3 前端尚未提供 `to_ir`）：
+下面用 [OpenQASM 2](./qasm2/ir-conversion.md) 的 Bell 电路演示完整流程。使用 OpenQASM 3 时，请用 [QASM 3 Bell 电路示例](./qasm3/ir-conversion.md#1-最小端到端往返) 中生成 `ir` 的代码替换前两步，从第 3 步开始复用同一份采样代码。转换前请确认程序符合 [QASM 3 电路子集和初始化要求](./ir.md#openqasm-3)。
 
 ```rust
 use qasmkit::qasm2::{self, StdlibRecognition, ToIrOptions};
@@ -114,7 +112,7 @@ measure q -> c;
 | :--- | :--- | :--- |
 | `Statevector` | `evolve` / `evolve_single` | 纯酉线路的完整振幅，保留全局相位，`q[0]` 对应最低位。调用方法须与计划精度一致 |
 | `Statevector` | `expectation` / `expectation_batch` | 实系数 Pauli 和的 `f64` 期望值，批量结果按输入顺序返回。无抽样误差，单/双精度计划均可调用 |
-| `Samples` | `run`（或一步式 `sample`） | 含测量、复位或经典分支的任意电路，仅返回显式经典写入，不暴露振幅 |
+| `Samples` | `run`（或一步式 `sample`） | 支持测量、复位和受限的经典分支，返回显式经典写入的结果 |
 | `StabilizerSamples` | `run` | 仅含支持范围内的 Clifford 门与角度的电路，可处理上百量子位；遇到非 Clifford 门在编译期报错并保留源码位置 |
 
 ### 3.1 态向量演化与直接 `Statevector` API
@@ -171,7 +169,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `BitString` 打印（`Display`）时**高位在左**，`words()` 按**低 64 位字在前**返回切片（宽度为 0 时返回空切片 `&[]`）。例如 3 位寄存器仅第 0 位为 1 时，打印为 `"001"`，`words()` 返回 `&[1]`。
 - 在经典等值判断中，**零宽位寄存器**（`creg c[0];`）只与整数 `0` 相等，不访问相邻存储。
 
-当电路包含中途测量、`reset` 或 `if (c == k)` 反馈时，`Samples` 自动切换到逐 shot 轨迹执行（`SamplingAlgorithm::Trajectory`）：
+用 `Simulator::compile` 编译 `Samples` 时，仿真器从全零态出发，会移除入口块中冗余的复位。它扫描到第一次测量或分支为止，只移除对应量子位尚未参与门操作时的 `reset`。因此，即使原始 IR 的档位是 `DynamicFeedback`，只含前置复位、门和末端测量的电路也可使用静态采样。这项优化不适用于 `Statevector`、`StabilizerSamples` 或可重复绑定参数的计划。
+
+若仍有中途测量、复位或经典反馈，`Samples` 使用逐 shot 轨迹（`SamplingAlgorithm::Trajectory`）。下面的电路包含测量反馈。
 
 ```rust
 use qasmkit::qasm2::{self, StdlibRecognition, ToIrOptions};
@@ -381,7 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 策略 | 含义与触发条件 |
 | :--- | :--- |
-| `Constant` | 无任何可观测经典写入；不分配态向量，`execution_width = 0`，直接产出全零结果 |
+| `Constant` | 静态 `Samples` 计划无可观测经典写入；不分配态向量，`execution_width = 0`，直接产出全零结果 |
 | `FullCdf` | 基于完整 $2^n$ 累积分布表抽样（静态采样，观测比特占比较高时优先） |
 | `MarginalCdf` | 先投影到被观测比特再构建较小 CDF（观测比特不超过总位宽一半时优先） |
 | `Sorted { batch_size }` | 内存不足以容纳 CDF 时按有序阈值分批扫描态向量 |
@@ -425,7 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `qasmkit-sim` 校验 `VerifiedIr` 时会显式拒绝以下超出当前执行模型的能力（保留源码 `Span`）：
 
-- 显式经典变量初始化（`ClassicalVar::init`）及非 `BitReg == UnsignedInt` 形式的条件表达式。
+- 显式经典变量初始化（`ClassicalVar::init`）及非 `Var == UnsignedInt` 形式的条件表达式。左侧可以是标量 `Bit` 或整个 `BitReg`，例如 [QASM 3 的 `if (c)` 可转换为标量等值判断](./qasm3/ir-conversion.md#4-反馈条件重写规则)。
 - 一般门幂（`GENERAL_POWER`）、读取可变经典存储的动态角度（`DYNAMIC_ANGLES`）与可达的 `opaque` 门。
 - `OutputKind::Statevector` 下的 `Measure`、`Reset`、`If`。
 - `OutputKind::StabilizerSamples` 下不在第 3.3 节清单内的门或角度。
@@ -476,6 +476,7 @@ fn main() {
 
 - [IR 中间表示](./ir.md) — `IrBuilder`、`VerifiedIr`、能力分级、内联与基集分解。
 - [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md) — `to_ir`、`UGateConvention` 与 `StdlibRecognition`。
+- [QASM 3 与 IR 双向转换](./qasm3/ir-conversion.md) — 电路子集、初始化与反馈条件。
 - [核心概念](./concepts.md) — Workspace 边界与防资源耗尽设计承诺。
-- [快速上手](./getting-started.md) — OpenQASM 2 常用入门场景。
+- [快速上手](./getting-started.md) — 从源码分析到电路构造与导出。
 - 完整 API 参考与可执行 doctest：运行 `cargo doc -p qasmkit-sim --no-deps --open`。

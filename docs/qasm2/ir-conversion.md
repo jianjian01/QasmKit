@@ -2,7 +2,7 @@
 
 `qasmkit::qasm2` 提供两个方向的转换：
 
-- `to_ir(&VerifiedProgram, &ToIrOptions)`：把已通过完整前端分析的 OpenQASM 2 程序转换为 `VerifiedIr`。
+- `to_ir(&VerifiedProgram, &ToIrOptions)`：把已通过语义检查的 OpenQASM 2 程序转换为 `VerifiedIr`。
 - `from_ir(&VerifiedIr, &FromIrOptions)`：把已校验 IR 转换为 OpenQASM 2 AST，并返回显式相位损失记录。
 
 `VerifiedProgram::to_ir(&options)` 与自由函数 `to_ir` 等价。直接依赖子 crate 时使用 `qasmkit_qasm2`；通过根门面时使用 `qasmkit::qasm2`，接口相同。
@@ -51,7 +51,7 @@ QASM 2 源码
   → 严格 OpenQASM 2.0 源码
 ```
 
-`from_ir` 产出 `Program` AST，并附带显式 `OPENQASM 2.0;` 头；它不会直接返回重新分析后的 `VerifiedProgram`。需要语义凭证时，应像上例一样重新执行 `analyze`。
+`from_ir` 产出 `Program` AST，并附带显式 `OPENQASM 2.0;` 头；它不会直接返回重新分析后的 `VerifiedProgram`。上例用 `analyze` 按默认宽松策略重新验证。若目标要求严格语义，请用 `analyze_with_options` 配合 `AnalyzeOptions::strict()`，并检查 `verified()`。详见[严格解析与重分析](./compatibility.md#4-emit_resolved-重分析时的选项对齐)。
 
 往返比较的是量子与经典语义。寄存器广播、门定义顺序、源码拼写、注释和 `include` 布局可能被规范化。
 

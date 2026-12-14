@@ -177,12 +177,14 @@ impl IncludeResolver for FsIncludeResolver {
 
 ## 5. 循环检测、重复引入去重与展开预算
 
-`ExpandOptions` 控制 `include` 展开的安全边界与去重策略：
+一站式分析先从 `ParseOptions::max_tokens` 扣除根文件用量，再用剩余额度扫描新引入的文件。相同规范 ID 命中解析缓存时，即使再次展开，也不会重复扣除 token。超限时报告 `Q2L010` 并停止展开。单独调用 `expand` 时，根文件已经解析完毕，传入的 token 额度仅用于引入文件。
+
+`ExpandOptions` 另行控制展开预算与去重策略。
 
 - **循环检测（`Q2I002`）**：按 `ResolvedInclude.id` 判定当前活跃展开栈上的循环。不同目录的同名文件（如 `dir_a/part.inc` 与 `dir_b/part.inc`）拥有不同 ID，**不会**误报循环；同一文件的不同路径别名（如 `a.inc` 与 `./a.inc`）映射到同一 ID，能准确报错。
 - **展开去重（`deduplicate_includes`，默认 `false`）**：
   - OpenQASM 2 默认按纯文本内联展开。若项目中多个子文件各自写了 `include "qelib1.inc";`，默认会在第二次展开时触发重复门定义 `Q2S002`。
-  - 将 `ExpandOptions::default().with_deduplicate_includes(true)` 开启后，同一规范 `id` 只展开一次，**不扣减** `max_included_files` 预算，但仍会在 `include_edges` 中记录依赖边（便于 LSP 跳转与依赖图分析）。
+  - 将 `ExpandOptions::default().with_deduplicate_includes(true)` 开启后，同一规范 `id` 只展开一次，后续被跳过的引入不再扣减 `max_included_files` 预算，但仍会在 `include_edges` 中记录依赖边（便于 LSP 跳转与依赖图分析）。
 - **身份冲突（`Q2I005`）** 同一规范 ID 的文本和来源必须一致。已缓存文件再次出现时，先检查冲突，再判断循环与去重。
 - **展开预算**
   - `max_include_directives`（默认 `4_096`）限制全部指令尝试，包括失败和去重的尝试，超限报告 `Q2I004`。

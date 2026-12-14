@@ -14,9 +14,11 @@
 
 ---
 
-## 1. 从 QASM 2 或 Rust 构造 IR
+## 1. 从 OpenQASM 2、OpenQASM 3 或 Rust 构造 IR
 
-已有 OpenQASM 2 源码时，先完成前端分析，再调用 `to_ir`：
+两个前端都先用 `analyze` 检查源码，再从分析结果取得 `VerifiedProgram`。转换成功后，两个版本得到的 `VerifiedIr` 都可以交给 `analyze_stats`、`inline_gates` 或 [CPU 仿真器](./sim.md)。
+
+### OpenQASM 2
 
 ```rust
 use qasmkit::qasm2;
@@ -29,6 +31,22 @@ assert_eq!(circuit.num_qubits(), 2);
 ```
 
 完整的相位、广播和导出规则见 [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)。
+
+### OpenQASM 3
+
+`qasm3::to_ir` 只接受[可执行电路子集](./qasm3/ir-conversion.md)。即使源码通过了语义分析，含循环或动态量子寻址的程序仍可能在转换时收到 `Q3C001`。
+
+```rust
+use qasmkit::qasm3;
+
+let source = "OPENQASM 3.0; qubit q; reset q; bit c = measure q;";
+let parsed = qasm3::analyze("input.qasm", source);
+let verified = parsed.verified().unwrap();
+let circuit = qasm3::to_ir(verified).unwrap();
+assert_eq!(circuit.num_qubits(), 1);
+```
+
+默认转换要求每条路径在首次施门或测量前都已复位相应量子位，退出时所有量子位也须就绪。CLI 和 Python 的 IR 转换使用这一默认策略。若宿主保证零态输入，Rust 调用方可以将 `LowerOptions::assume_zeroed_qubits` 设为 `true` 并调用 `qasm3::to_ir_with_options`。经典位仍须初始化，详见[初始化证明与 Q3C002](./qasm3/ir-conversion.md#2-明确初始化证明q3c002)。
 
 ### 用 `IrBuilder` 构造 Bell 电路
 
@@ -358,7 +376,7 @@ assert_eq!(flat.block(flat.entry()).unwrap().ops.len(), 2);
 | `MEASURE` / `MID_CIRCUIT_MEASURE` | 含测量 / 分支内测量、重复测量或测量后再次使用该量子位 |
 | `RESET` | 含复位 |
 | `FORWARD_BRANCH` / `ELSE_OR_SWITCH` | 单支 `If` / 含 `else` 的 `If` |
-| `CLASSICAL_COMPUTE` | 显式初始化或超出位寄存器等值比较的条件计算 |
+| `CLASSICAL_COMPUTE` | 显式经典初始化，或条件不符合 `Var == UnsignedInt` 形式（左侧可为标量 `Bit` 或整个 `BitReg`） |
 | `DYNAMIC_ANGLES` | 门角度或幂指数读取可变经典存储 |
 | `GATE_MODIFIERS` | 可达调用带修饰符 |
 | `USER_GATES` / `OPAQUE_GATES` | 可达复合门 / opaque 调用 |
@@ -366,10 +384,10 @@ assert_eq!(flat.block(flat.entry()).unwrap().ops.len(), 2);
 | `HARDWARE_QUBITS` | 至少一个逻辑位具有物理绑定 |
 | `GENERAL_POWER` | 幂超出可受控展开的静态整数类别 |
 
-`contains(flags)` 检查指定位是否全部存在。`IrProfile` 是进一步归并的粗粒度档位：
+`contains(flags)` 检查指定位是否全部存在。`IrProfile` 是进一步归并的粗粒度档位。若同时符合多项，以下列表中靠后的档位优先。
 
 - `PureUnitary`：纯酉、静态角度。
-- `Static`：只有满足静态末端规则的测量。
+- `Static`：每次测量都是该量子位的最后一次非屏障操作，其他量子位仍可继续施门。
 - `DynamicFeedback`：含分支、复位或中途测量。
 - `FullHybrid`：含经典计算、动态角度或一般幂。
 
@@ -493,7 +511,7 @@ match program.into_verified(&VerifyOptions::default()) {
 接入下游前，建议依次确认：
 
 1. 输入是 `VerifiedIr`，并且后续编辑已重新校验。
-2. 后端支持 `capabilities()` 中的具体门、修饰符与 opaque 签名。
+2. 根据 `capabilities()` 预筛后，再逐项核对后端支持的门、修饰符与 opaque 签名。
 3. 全局相位策略符合消费者要求，受控场景保留相对相位。
 4. 变换后重新读取 ID、声明和操作，不复用旧表句柄。
 5. 为不可信输入设置合理的构造、校验、内联、统计和导出预算。
@@ -502,7 +520,9 @@ match program.into_verified(&VerifyOptions::default()) {
 
 - [CPU 仿真、采样与参数扫描](./sim.md)
 - [QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)
+- [QASM 3 与 IR 双向转换](./qasm3/ir-conversion.md)
 - [QASM 2 读取与分析](./qasm2/analyzing-circuits.md)
+- [QASM 3 读取与分析](./qasm3/analyzing-circuits.md)
 - [标准门、修饰符与完整矩阵约定](../crates/ir/src/gate.rs)
 - [程序表与操作定义](../crates/ir/src/program.rs)
 - 逐类型和方法签名：运行 `cargo doc -p qasmkit-ir --no-deps --open`

@@ -57,7 +57,7 @@ println!("{qasm}");
 | 入口 | 输入类型 | 特点 | 适用场景 |
 | :--- | :--- | :--- | :--- |
 | `emit` / `emit_program` | `&Program`（AST） | 保留 `include` 指令与语句顺序，规范化宽松语法（补 `OPENQASM 2.0;`、去掉空 `;` / 尾逗号 / 一元 `+`、单引号转双引号、`1e-5` 补小数点为 `1.0e-5`） | 代码构造导出、不展开 `include` 的代码清洗与归一化 |
-| `emit_resolved` | `&VerifiedProgram` | 自包含严格输出（无 `include`），声明按 `OPENQASM 2.0;` → `qreg` → `creg` → `gate`/`opaque` → 操作顺序归整，并把宽松空 `barrier;` 展开为合法目标列表 | 编译器输出、将多文件/宽松电路归整为单文件标准 OpenQASM 2.0 |
+| `emit_resolved` | `&VerifiedProgram` | 展开 `include`，默认省略自定义内建门声明，声明按 `OPENQASM 2.0;` → `qreg` → `creg` → `gate`/`opaque` → 操作顺序归整，按原位置展开空 `barrier;`，省略没有目标寄存器的顶层空屏障 | 编译器输出、将多文件/宽松电路归整为单文件标准 OpenQASM 2.0 |
 
 ### 清洗不规范的宽松 QASM
 
@@ -80,7 +80,7 @@ assert!(strict.contains("rx(1.0e-5) q[0];"));
 assert!(strict.contains("barrier q;"));
 ```
 
-> **重要**：如果把 `parse(src)` 的结果直接传给 `emit` / `emit_program`，**务必先检查 `!parsed.has_errors()`**。解析器具备错误恢复能力（例如遇到 `2 ** 3` 或未闭合字符串时会报错并恢复出合法形状的 AST），跳过 `has_errors()` 检查可能会把恢复后的残缺语句静默导出。需要端到端无损保证时请使用 `analyze*` + `emit_resolved`。
+> **重要**：如果把 `parse(src)` 的结果直接传给 `emit` / `emit_program`，**务必先检查 `!parsed.has_errors()`**。解析器具备错误恢复能力（例如遇到 `2 ** 3` 或未闭合字符串时会报错并恢复出合法形状的 AST），跳过 `has_errors()` 检查可能会把恢复后的残缺语句静默导出。需要检查所有前端阶段时，请将 `analyze*` 返回的 `verified()` 结果交给 `emit_resolved`。生成文本不会保留原始注释与排版。
 
 ---
 
@@ -89,7 +89,7 @@ assert!(strict.contains("barrier q;"));
 只要 `emit` / `emit_program` / `emit_resolved` 返回 `Ok(text)`（且长度不超过 `u32::MAX` 字节、表达式在解析预算内），输出保证满足：
 
 - **可被严格模式零错误重解析**：`parse_with_options(&text, &ParseOptions::strict())` 零诊断通过。
-- **幂等**：再次 `parse` → `emit` 结果保持稳定。
+- **语义验证**：如果下游要求严格语义，请再用 `AnalyzeOptions::strict()` 分析输出。零长度寄存器等宽松模式允许的结构仍可能被拒绝，见[重分析示例与选项对齐](./compatibility.md#4-emit_resolved-重分析时的选项对齐)。
 - **最小括号与迭代打印**：按 OpenQASM 2 精确优先级与右结合 `^` 打印最少括号，深表达式采用显式栈迭代打印防爆栈；连续一元负号以空格分隔为 `- -x`（而非额外包裹 `-(-x)`），确保重解析时表达式深度与节点数不会翻倍。
 
 ---
@@ -133,7 +133,7 @@ assert!(self_contained.contains("opaque iswap q0, q1;"));
 
 `EmitOptions` 默认启用 **`max_output_bytes = Some(64 * 1024 * 1024)`**（64 MiB）并配合可失败容量预留，防止大量空 `barrier;` 展开时触发平方级内存爆炸。你可以通过 `.with_max_output_bytes(Some(limit))` 调小或 `.with_max_output_bytes(None)` 取消上限。
 
-所有生成失败均返回结构化 `EmitError`（可通过 `err.span()` 取得对应源码位置），完整变体清单见 [诊断码与错误速查表](./diagnostics-reference.md#五源码生成错误emiterror)。
+所有生成失败均返回结构化 `EmitError`（`err.span()` 返回 `Option<Span>`，`InvalidIndent` 与 `OutputTooLarge` 没有关联位置），完整变体清单见 [诊断码与错误速查表](./diagnostics-reference.md#五源码生成错误emiterror)。
 
 ---
 

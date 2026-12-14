@@ -1,12 +1,12 @@
-//! QasmKit: a pure-Rust, zero-dependency OpenQASM frontend library.
+//! QasmKit provides Rust frontends for OpenQASM 2.0, 3.0, and 3.1 and a shared circuit IR.
 //!
 //! QasmKit is designed as reusable frontend infrastructure for quantum SDKs,
 //! compilers, simulators, linters, and language servers (LSP):
 //!
 //! - **Decoupled frontends**: OpenQASM 2 ([`qasm2`]) and OpenQASM 3 ([`qasm3`])
 //!   are implemented independently and do not depend on each other.
-//! - **Panic-free parsing & error recovery**: arbitrary malformed input produces
-//!   structured diagnostics and partial ASTs instead of panicking.
+//! - **Error recovery**: parsers report structured diagnostics and retain partial
+//!   syntax where recovery is possible. Configurable limits bound frontend work.
 //! - **No filesystem coupling**: `include` resolution is injected via
 //!   [`common::IncludeResolver`], with embedded `qelib1.inc` and `stdgates.inc` support for
 //!   WASM, FFI, and sandboxed hosts.
@@ -19,15 +19,17 @@
 //!   text/ANSI rendering, version representation, and `include` resolvers.
 //! - [`ir`]: language-independent circuits, construction, verification,
 //!   gate inlining, basis decomposition, and circuit statistics.
-//! - [`qasm2`]: complete OpenQASM 2 frontend (lexer, parser, `include` expander,
+//! - [`qasm2`]: OpenQASM 2.0 frontend (lexer, parser, `include` expander,
 //!   embedded `qelib1.inc`, semantic analyzer, broadcast expansion, builder, and
 //!   canonical strict OpenQASM 2.0 emitter),
 //!   with IR conversion via [`qasm2::to_ir`] and [`qasm2::from_ir`].
-//! - [`qasm3`]: complete OpenQASM 3.0 and 3.1 frontend (lossless lexer,
+//! - [`qasm3`]: OpenQASM 3.0 and 3.1 frontend (lossless lexer,
 //!   recoverable parser, include expansion, embedded `stdgates.inc`, classical
 //!   types/arrays/control-flow, subroutines, timing, calibration boundaries,
-//!   builder, and canonical emitter), with checked IR conversion via
-//!   [`qasm3::to_ir`] and [`qasm3::from_ir`].
+//!   builder, and canonical emitter). Calibration bodies are preserved as opaque text.
+//!   [`qasm3::to_ir`] and [`qasm3::from_ir`] convert the supported circuit subset,
+//!   including restricted measurement feedback. The default lowering options
+//!   require explicit qubit initialization.
 //!
 //! For ideal CPU simulation, Pauli expectation values, and Clifford stabilizer
 //! sampling, the workspace also provides the standalone `qasmkit-sim` crate
@@ -129,5 +131,5 @@ pub use qasmkit_common as common;
 pub use qasmkit_ir as ir;
 /// OpenQASM 2 frontend (lexer, parser, expander, semantic analyzer, builder, emitter, and IR conversion).
 pub use qasmkit_qasm2 as qasm2;
-/// OpenQASM 3 circuit frontend.
+/// OpenQASM 3.0 and 3.1 frontend with circuit-subset IR conversion.
 pub use qasmkit_qasm3 as qasm3;

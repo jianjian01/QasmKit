@@ -159,7 +159,7 @@ OpenQASM 2 允许把操作作用在整个寄存器上（例如 `h q;`、`cx a, b
 
 ### 推荐：带上限的 `collect_expanded(op, max_ops)`
 
-面对不可信输入（例如恶意声明 `qreg q[1000000000]; h q;`），使用 `collect_expanded` 在分配前检查展开长度与内存容量，超限时返回 `Err(BroadcastLimitExceeded)` 而非 OOM：
+面对不可信输入（例如恶意声明 `qreg q[1000000000]; h q;`），用 `collect_expanded` 限制单次展开规模。`max_ops` 对普通广播限制操作数，对屏障限制要收集的目标比特数。超限时返回 `Err(BroadcastLimitExceeded)`。
 
 ```rust
 use qasmkit::qasm2::{self, ExpandedOp};
@@ -192,8 +192,8 @@ for item in &group.ops {
 
 ### 惰性流式遍历：`iter_expanded` 与 `iter_barrier_qubits`
 
-- 对非 `Barrier` 操作，`prog.iter_expanded(op)` 以 $O(1)$ 内存惰性逐个产出 `ExpandedOp`。
-- 对 `ResolvedOp::Barrier`，直接调用 `iter_expanded(op).ops.next()` 会一次性把目标比特展平到 `Vec<Qubit>`。如果希望以**零分配、$O(1)$ 内存**流式遍历任意宽度的 `barrier`（哪怕寄存器宽度接近 `usize::MAX`），请使用 `iter_barrier_qubits`：
+- 对非 `Barrier` 操作，`prog.iter_expanded(op)` 逐个产出 `ExpandedOp`，无需一次收集整个广播结果。
+- 对 `ResolvedOp::Barrier`，直接调用 `iter_expanded(op).ops.next()` 会一次性把目标比特展平到 `Vec<Qubit>`。处理不可信宽度时，可改用 `ops.try_next(max_barrier_qubits)`，超限时返回 `Err(BroadcastLimitExceeded)` 且不推进迭代器。只需要逐位访问时，使用 `iter_barrier_qubits`。
 
 ```rust
 use qasmkit::qasm2::{self, ResolvedOp};
@@ -237,7 +237,7 @@ assert!(sym.is_custom_builtin());
 
 ## 5. 超宽经典寄存器与 `UnsignedInt`
 
-OpenQASM 2 允许任意宽度的经典寄存器（例如 `creg c[256];`）和超大 `if` 常量。`Condition.value` 使用 `UnsignedInt` 存储规范十进制无符号整数，支持：
+寄存器宽度受宿主 `usize` 限制，但可以超过 64 位（例如 `creg c[256];`）。`Condition.value` 使用 `UnsignedInt` 存储规范十进制无符号整数，支持：
 
 - `to_u64()` / `to_u128()`（安全转换，溢出返回 `None`）
 - `exceeds_bit_width(bits)`（精确判断 `value >= 2^bits`）
@@ -250,7 +250,7 @@ OpenQASM 2 允许任意宽度的经典寄存器（例如 `creg c[256];`）和超
 如果你不走 `analyze*`，而是手动组合 `parse` → `expand` → `analyze_program`，请务必**在每个阶段检查 `has_errors()`**：
 
 - `analyze_program` 只能看到展开后的 `statements` 切片，无法得知 `parse` 阶段是否丢弃过语法错误或 `expand` 阶段是否跳过了缺失的 `include`。
-- 需要端到端“全四阶段零错误”保障时，请始终使用 `analyze` 或 `analyze_with_options`。
+- `expand` 只使用传入的解析器。若要自动加载内置 `qelib1.inc`，并让根文件和引入文件[共享 token 预算](./includes-and-stdlib.md#5-循环检测重复引入去重与展开预算)，请使用 `analyze_with_options`。
 
 ---
 

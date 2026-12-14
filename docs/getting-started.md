@@ -1,27 +1,22 @@
-# 快速上手
+# Rust 快速上手
 
-本页带你在 5 分钟内跑通 QasmKit 最常用的 3 个场景：**读取并校验 OpenQASM 2 电路**、**处理自定义 `include`**、以及**用 Rust 代码构造电路并导出标准 OpenQASM 2.0**。
-
----
+这里从 Rust 程序中读取 OpenQASM 2 电路、运行 OpenQASM 3 采样，再演示如何提供包含文件和用代码构建电路。每段 Rust 示例都可以单独放进 `src/main.rs` 运行。
 
 ## 1. 添加依赖
 
-QasmKit 使用 **Rust Edition 2024**（纯 `std`，无第三方依赖）。在你的 `Cargo.toml` 中引入根门面库 `qasmkit`：
+准备 Rust 1.91 或更新版本和一份 QasmKit 源码检出。在你的 `Cargo.toml` 中把路径替换为本地仓库位置。后面的 QASM 3 采样示例需要额外依赖 `qasmkit-sim`。
 
 ```toml
 [dependencies]
 qasmkit = { path = "/path/to/qasmkit" }
-# 或通过 Git 仓库引入：
-# qasmkit = { git = "https://github.com/jianjian01/qasmkit" }
+qasmkit-sim = { path = "/path/to/qasmkit/crates/sim" }
 ```
 
-如果只需要部分能力，也可以直接按需依赖子 crate（`qasmkit-common`、`qasmkit-ir`、`qasmkit-qasm2`）。QASM 2 前端已经包含 IR 双向转换入口。要对转换后的电路进行采样或计算期望值，请另行添加 [qasmkit-sim](sim.md)。
+门面库 `qasmkit` 提供 `common`、`ir`、`qasm2` 和 `qasm3`。如果只需要某个模块，也可以在 `Cargo.toml` 中直接依赖对应的子 crate。
 
----
+## 2. 分析 OpenQASM 2 并读取电路操作
 
-## 2. 场景一：解析、校验并遍历电路操作
-
-最常见的入口是 `qasmkit::qasm2::analyze`：一步完成**词法 → 语法 → 内置 `qelib1.inc` 展开 → 语义分析**。
+`qasm2::analyze` 会解析源码、展开内置的 `qelib1.inc` 并检查语义。这个例子把整寄存器测量展开为两条单比特操作。输入不合法时，可用同一个结果对象渲染源码诊断。
 
 ```rust
 use qasmkit::common::RenderOptions;
@@ -40,22 +35,26 @@ measure q -> c;
 
     let out = qasm2::analyze("bell.qasm", src);
 
-    // 1) 若存在任何错误，直接渲染类 rustc 风格的诊断信息
     let Some(verified) = out.verified() else {
         eprintln!("{}", out.render_diagnostics_with(&RenderOptions::rich()));
         return;
     };
 
-    // 2) VerifiedProgram 实现了 Deref<Target = ResolvedProgram>，可直接读取符号表
     println!(
         "总量子比特: {}, 总经典比特: {}",
         verified.total_qubits(),
         verified.total_clbits()
     );
 
-    // 3) 将整寄存器广播操作（如 `measure q -> c;`）安全展开为单比特指令
+    // 每次最多展开 10_000 项，超出时报告预算错误。
     for op in verified.operations() {
-        let group = verified.collect_expanded(op, 10_000).expect("within op limit");
+        let group = match verified.collect_expanded(op, 10_000) {
+            Ok(group) => group,
+            Err(err) => {
+                eprintln!("{err}");
+                return;
+            }
+        };
         for item in group.ops {
             match item {
                 ExpandedOp::GateCall { gate, qubits, .. } => {
@@ -72,13 +71,56 @@ measure q -> c;
 }
 ```
 
-> **提示**：标准头文件 `qelib1.inc` 已经内嵌在库中，默认使用论文原版 23 门（`Qelib1::Spec`）。如果输入依赖 Qiskit 扩展门（如 `swap`、`p`、`sx`、`rzz`），见下一节或 [Include 机制与标准库](./qasm2/includes-and-stdlib.md)。
+`verified.operations()` 保留源码里的寄存器级操作，`collect_expanded` 按设定的上限展开。在比较宽的电路里也可以边展开边消费，方法见 [QASM 2 电路分析指南](./qasm2/analyzing-circuits.md)。
 
----
+## 3. 用 OpenQASM 3 运行一次采样
 
-## 3. 场景二：自定义 `include` 与严格模式
+这个例子把 OpenQASM 3.1 的 Bell 电路转成 IR，再采样 128 次。`reset q;` 声明量子位的初始状态，`bit[2] c = measure q;` 把测量写入经典存储。
 
-QasmKit **不直接访问文件系统**，因此可以无缝运行在 WASM、浏览器或沙箱环境中。自定义子文件通过 `MemoryIncludeResolver`（或你自己实现的 `IncludeResolver`）传入：
+```rust
+use qasmkit::common::{Diagnostic, RenderOptions, render_diagnostics_with};
+use qasmkit::qasm3;
+use qasmkit_sim::{RunOptions, Simulator};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+OPENQASM 3.1;
+include "stdgates.inc";
+qubit[2] q;
+reset q;
+h q[0];
+cx q[0], q[1];
+bit[2] c = measure q;
+"#;
+
+    let analysis = qasm3::analyze("bell.qasm", source);
+    let sources = &analysis.expansion().sources;
+    let render = |diagnostics: &[Diagnostic]| {
+        render_diagnostics_with(diagnostics, sources, &RenderOptions::rich())
+    };
+    let verified = analysis.verified().ok_or_else(|| render(&analysis.diagnostics))?;
+    let ir = qasm3::to_ir(verified).map_err(|err| render(std::slice::from_ref(&err)))?;
+
+    let mut run = RunOptions::default();
+    run.shots = 128;
+    run.seed = 42;
+    let result = Simulator::default().sample(&ir, &run)?;
+    assert_eq!(result.counts.iter().map(|(_, count)| count).sum::<u64>(), 128);
+    for (bits, count) in result.counts {
+        assert!(matches!(bits.to_string().as_str(), "00" | "11"));
+        println!("{bits}: {count}");
+    }
+    Ok(())
+}
+```
+
+前端分析通过后，`to_ir` 还会检查构造是否在转换范围内，以及初始化能否得到证明。比如去掉例子中的 `reset` 会触发 `Q3C002`。需要处理循环、时序或动态索引时，先查 [QASM 3 转换指南](./qasm3/ir-conversion.md)。采样模式与资源预算见[仿真指南](./sim.md)。
+
+## 4. 提供内存中的包含文件
+
+Rust 前端通过 `IncludeResolver` 向宿主请求文件。用 `MemoryIncludeResolver` 可以直接从字符串提供 `helpers.inc`，这也适合测试或编辑器里还没保存的文件。
+
+这个 QASM 2 例子使用严格预设，同时显式选用含 `swap` 的 `Qelib1::QiskitLegacy`。预设和标准门库可以分别选择。
 
 ```rust
 use qasmkit::common::MemoryIncludeResolver;
@@ -97,7 +139,6 @@ bell q[0], q[1];
 swap q[0], q[1];
 "#;
 
-    // 使用严格模式 + 内置 42 门 Qiskit Legacy 标准库（包含 swap）
     let options = AnalyzeOptions::strict().with_qelib1(Qelib1::QiskitLegacy);
     let out = qasm2::analyze_with_options("main.qasm", main_src, &resolver, &options);
 
@@ -105,11 +146,11 @@ swap q[0], q[1];
 }
 ```
 
----
+QASM 3 使用同一包含文件接口。库文件名、版本继承和解析策略见 [QASM 2 包含文件指南](./qasm2/includes-and-stdlib.md)及 [QASM 3 包含文件指南](./qasm3/includes-and-stdlib.md)。
 
-## 4. 场景三：用代码构建电路并导出严格 OpenQASM 2.0
+## 5. 从 Rust 构建并导出 OpenQASM 2
 
-使用 `ProgramBuilder` 以流式 API 组装 AST，再调用 `qasm2::emit` 生成规范化的严格 OpenQASM 2.0 文本：
+用 `ProgramBuilder` 组装 AST，再调用 `qasm2::emit` 生成规范化源码。生成后可以重新分析，检查门和寄存器是否在选定预设下有效。
 
 ```rust
 use qasmkit::qasm2::{self, Argument, Expr, ProgramBuilder};
@@ -133,7 +174,14 @@ fn main() {
         .measure(Argument::reg("q"), Argument::reg("c"));
 
     let program = b.build();
-    let qasm = qasm2::emit(&program).expect("valid OpenQASM 2.0");
+    let qasm = qasm2::emit(&program).expect("可生成的 OpenQASM 2.0 源码");
+    let checked = qasm2::analyze_with_options(
+        "generated.qasm",
+        &qasm,
+        &qasmkit::common::NoopIncludeResolver,
+        &qasm2::AnalyzeOptions::strict(),
+    );
+    assert!(checked.verified().is_some(), "{}", checked.render_diagnostics());
     println!("{qasm}");
 }
 ```
@@ -151,14 +199,10 @@ cx q[0], q[1];
 measure q -> c;
 ```
 
----
+生成语法与重新验证的关系见 [QASM 2 源码生成指南](./qasm2/building-and-emitting.md)。如果要构造带版本号、类型或门修饰符的 QASM 3 程序，可以使用 [QASM 3 的 ProgramBuilder](./qasm3/building-and-emitting.md)。
 
-## 5. 下一步
+## 继续阅读
 
-- 了解流水线与 `strict` / `relaxed` 设计：[核心概念](./concepts.md)
-- 深入消费语义模型与条件广播：[读取与分析电路](./qasm2/analyzing-circuits.md)
-- 了解如何将不规范 QASM 清洗为严格 2.0：[程序构造与规范代码生成](./qasm2/building-and-emitting.md)
-- 构造、校验、内联和统计 IR：[IR 中间表示](./ir.md)
-- 转换 QASM 2 与 IR 并处理相位：[QASM 2 与 IR 双向转换](./qasm2/ir-conversion.md)
-- 运行态向量仿真、采样、期望值计算与参数扫描：[仿真指南](./sim.md)
-- 浏览本地完整 Rustdoc：运行 `cargo doc --workspace --no-deps --open`
+- [核心概念](./concepts.md)说明如何根据任务选择解析、验证、生成或执行入口。
+- [IR 指南](./ir.md)说明如何构造语言无关的电路、查询能力并做分析与变换。
+- [文档索引](./README.md)汇总各语言的指南、配置选项和诊断码。

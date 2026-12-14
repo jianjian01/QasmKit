@@ -1,6 +1,6 @@
 # AGENTS.md
 
-QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（library）workspace**，定位为面向多语言量子 SDK、编译器与开发工具（LSP / Linter / Formatter）的前端基础设施。
+QasmKit 为量子 SDK、编译器和开发工具提供 OpenQASM 2 与 OpenQASM 3 前端。Rust 核心由库组成，同一 workspace 还包含独立 CLI 和 Python 绑定。
 
 ## 动态多智能体协作
 
@@ -11,12 +11,12 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 
 ## 验证命令
 
-小步改动优先跑单包，完成任务前跑全量检查：
+开发时先跑相关 crate 的测试，交付前运行全量检查。
 
-- 单包测试：`cargo test -p <crate>`（`qasmkit` / `qasmkit-common` / `qasmkit-ir` / `qasmkit-sim` / `qasmkit-qasm2` / `qasmkit-qasm3`）
-- 全量测试：`cargo test --workspace`
-- 静态检查：`cargo clippy --workspace --all-targets`
-- 格式检查：`cargo fmt --all -- --check`（自动格式化：`cargo fmt --all`）
+- 用 `cargo test --locked -p <crate>` 测试单包。CLI 和 Python 绑定分别对应 `qasmkit-cli` 和 `qasmkit-python`。
+- 用 `cargo test --locked --workspace`、`cargo clippy --locked --workspace --all-targets` 和 `cargo fmt --all -- --check` 做全量检查。
+- 修改 Rust API 文档后运行 `cargo doc --locked --workspace --no-deps`。修改 README 或 `docs/` 的 Rust、CLI 示例后，在有 Bash 的环境中运行 `python3 scripts/verify-doc-examples.py`。
+- 修改 Python 绑定、示例或打包内容时，按 [Python 教程的维护者验证](docs/python.md#维护者验证)构建并测试已安装的 wheel。
 
 ## Workspace 边界
 
@@ -28,6 +28,9 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 - `qasmkit-qasm2`：独立的 OpenQASM 2.0 前端，负责解析、语义分析、源码生成和与 IR 的双向转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm3` 或 `qasmkit-sim`。
 - `qasmkit-qasm3`：独立的 OpenQASM 3.x 前端，负责本语言的前端处理和与 IR 的转换。仅允许依赖 `qasmkit-common` 和 `qasmkit-ir`，禁止依赖 `qasmkit-qasm2` 或 `qasmkit-sim`。
 - `qasmkit`（根 crate）：统一导出核心子 crate（`common` / `ir` / `qasm2` / `qasm3`），承载跨语言工作流编排。具体语言的解析、语义、生成、IR 转换与仿真由相应子 crate 实现。
+- `qasmkit-cli`（`crates/cli`）提供 `qasmkit` 可执行文件，负责命令行参数、文件输入输出和包含文件解析。Unix 文件访问使用 `rustix`。
+- `qasmkit-python`（`bindings/python`）通过 PyO3 构建 Python 扩展，负责 Python API、数据转换和打包。
+- CLI 和 Python 绑定直接调用各核心 crate 的解析、转换和仿真接口。
 - 各 crate 显式声明直接使用的依赖，禁止通过 IR 转导公共基础设施来规避直接依赖。
 
 ## 关键设计约束
@@ -54,5 +57,6 @@ QasmKit 是一个以 Rust 为核心的 **OpenQASM 2 / OpenQASM 3 纯库（librar
 
 ## 维护约定
 
-- 本文件只保留稳定、跨 crate 的高价值约束；不要写入详细设计文档、未落地的 API 清单或临时 TODO。
+- 本文件保留稳定的跨 crate 约束。开发者使用说明从 [docs/README.md](docs/README.md) 进入，API 签名以 Rustdoc 和绑定 docstring 为准。公开行为有变更时，同步检查相关指南、示例与配置或诊断参考。
+- `dev-docs/` 是 Git 忽略的本地设计笔记。可供团队和用户使用的当前说明写入 `docs/` 或相应 API 文档。
 - 后续单个 crate 规范变复杂时，在对应目录下按需新增局部 `AGENTS.md`（如 `crates/qasm2/AGENTS.md`），保持根目录文件精简。
