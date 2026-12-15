@@ -18,7 +18,7 @@ def main(args: list[str]) -> int:
     # Only materialize known links and restore the exact bytes even on failure.
     sources = {
         BINDING / "LICENSE": ROOT / "LICENSE",
-        BINDING / "LICENSE-UNICODE": ROOT / "crates/qasm3/src/lexer/LICENSE-UNICODE",
+        BINDING / "LICENSE-UNICODE": ROOT / "LICENSE-UNICODE",
     }
     for guide in (BINDING / "python/qasmkit/guides").glob("*.md"):
         sources[guide] = ROOT / "docs" / guide.name
