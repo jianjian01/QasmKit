@@ -1,0 +1,15 @@
+{
+  "name": "@qasmkit/cli-linux-x64",
+  "version": "0.1.0-alpha.0",
+  "description": "QasmKit CLI for Linux x64 (glibc)",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "files": ["bin/", "LICENSE", "LICENSE-UNICODE"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jianjian01/QasmKit.git",
+    "directory": "bindings/cli-node/platforms/linux-x64"
+  },
+  "license": "Apache-2.0"
+}

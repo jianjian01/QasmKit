@@ -2,6 +2,18 @@
 
 用 `qasmkit` 可以在终端检查 OpenQASM 2.0、3.0 和 3.1 文件，也可以在 CI 中读取诊断、统计信息和采样结果。先用 `check` 确认前端能处理输入，再用需要的命令转换源码或操作电路。
 
+## 通过 npx 运行
+
+使用 Node.js 18 或更新版本，无需单独安装即可运行稳定版：
+
+```sh
+npx --yes @qasmkit/cli --help
+```
+
+预发布版本使用 `npx --yes @qasmkit/cli@next --help`。也可以在项目中运行 `npm install --save-dev @qasmkit/cli`，再通过 `npx qasmkit --version` 调用。安装时必须保留可选依赖，主包借此选择本机的原生二进制。
+
+该方式支持 macOS ARM64/x64、Linux ARM64/x64（glibc 2.35+，如 Ubuntu 22.04+ / Debian 12+）和 Windows x64。旧版 glibc、musl Linux 或其他平台可从源码安装。
+
 ## 从源码安装
 
 使用 Rust 1.91 或更新版本，在仓库根目录运行以下命令。安装后确保 Cargo 的二进制目录在 `PATH` 中。

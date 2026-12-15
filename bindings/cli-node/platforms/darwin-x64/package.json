@@ -1,0 +1,14 @@
+{
+  "name": "@qasmkit/cli-darwin-x64",
+  "version": "0.1.0-alpha.0",
+  "description": "QasmKit CLI for macOS x64",
+  "os": ["darwin"],
+  "cpu": ["x64"],
+  "files": ["bin/", "LICENSE", "LICENSE-UNICODE"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jianjian01/QasmKit.git",
+    "directory": "bindings/cli-node/platforms/darwin-x64"
+  },
+  "license": "Apache-2.0"
+}
