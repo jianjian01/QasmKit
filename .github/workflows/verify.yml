@@ -231,10 +231,15 @@ jobs:
         run: |
           rustup toolchain install 1.91.0 --profile minimal --component clippy
           rustup target add wasm32-unknown-unknown wasm32-wasip2 --toolchain 1.91.0
-      - name: Install WASM toolchain (wasm-bindgen, wasm-tools, binaryen, wasmtime)
+      - name: Install WASM toolchain (wasm-bindgen, wasm-tools, wasmtime)
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          tool: wasm-bindgen-cli@0.2.130,wasm-tools@1.264.0,binaryen,wasmtime
+          tool: wasm-bindgen-cli@0.2.130,wasm-tools@1.264.0,wasmtime
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+          wasm-opt --version
       - name: Run host unit and integration tests for qasmkit-wasm
         run: cargo +1.91.0 test --locked -p qasmkit-wasm
       - name: Lint JS and WASI targets with clippy
@@ -381,7 +386,9 @@ jobs:
       - name: Verify shared library metadata (Linux)
         if: runner.os == 'Linux'
         run: |
-          readelf -sW target/debug/libqasmkit_c.so | grep -q '@@QASMKIT_1'
+          readelf -d target/debug/libqasmkit_c.so | grep -q 'SONAME.*\[libqasmkit_c\.so\]'
+          readelf --dyn-syms -W target/debug/libqasmkit_c.so | grep -q ' qk_abi_major$'
+          ! readelf --dyn-syms -W target/debug/libqasmkit_c.so | grep -q ' rust_eh_personality$'
       - name: Verify shared library install_name (macOS)
         if: runner.os == 'macOS'
         run: |

@@ -325,14 +325,24 @@ jobs:
                           f"{target} requires GLIBC {max_glibc[0]}.{max_glibc[1]}, "
                           "exceeding documented baseline 2.35"
                       )
-              syms = subprocess.run(
-                  ["readelf", "-sW", str(so_path)],
+              dyn_info = subprocess.run(
+                  ["readelf", "-d", str(so_path)],
                   check=True,
                   capture_output=True,
                   text=True,
               ).stdout
-              if "@@QASMKIT_1" not in syms:
-                  raise SystemExit("Expected QASMKIT_1 symbol version in libqasmkit_c.so")
+              if not re.search(r"SONAME.*\[libqasmkit_c\.so\]", dyn_info):
+                  raise SystemExit("Expected SONAME [libqasmkit_c.so] in libqasmkit_c.so")
+              syms = subprocess.run(
+                  ["readelf", "--dyn-syms", "-W", str(so_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              if not re.search(r"\bqk_abi_major\b", syms):
+                  raise SystemExit("Expected qk_abi_major in libqasmkit_c.so dynamic symbols")
+              if re.search(r"\brust_eh_personality\b", syms):
+                  raise SystemExit("Unexpected leaked rust_eh_personality in libqasmkit_c.so")
           elif target.endswith("-apple-darwin"):
               dylib_path = profile_dir / "libqasmkit_c.dylib"
               install_name = subprocess.run(

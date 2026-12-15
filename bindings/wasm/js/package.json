@@ -1,6 +1,6 @@
 {
   "name": "qasmkit",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "WebAssembly bindings for QasmKit (OpenQASM 2/3 frontend, IR, and quantum circuit simulator)",
   "type": "module",
   "exports": {

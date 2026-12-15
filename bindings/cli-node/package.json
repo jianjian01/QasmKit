@@ -1,6 +1,6 @@
 {
   "name": "@qasmkit/cli",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "QasmKit command-line tools for OpenQASM 2 and 3",
   "type": "module",
   "bin": {
@@ -27,10 +27,10 @@
   },
   "license": "Apache-2.0",
   "optionalDependencies": {
-    "@qasmkit/cli-darwin-arm64": "0.1.0-alpha.0",
-    "@qasmkit/cli-darwin-x64": "0.1.0-alpha.0",
-    "@qasmkit/cli-linux-arm64": "0.1.0-alpha.0",
-    "@qasmkit/cli-linux-x64": "0.1.0-alpha.0",
-    "@qasmkit/cli-win32-x64": "0.1.0-alpha.0"
+    "@qasmkit/cli-darwin-arm64": "0.1.0-alpha.1",
+    "@qasmkit/cli-darwin-x64": "0.1.0-alpha.1",
+    "@qasmkit/cli-linux-arm64": "0.1.0-alpha.1",
+    "@qasmkit/cli-linux-x64": "0.1.0-alpha.1",
+    "@qasmkit/cli-win32-x64": "0.1.0-alpha.1"
   }
 }

@@ -317,8 +317,13 @@ private:
 
 namespace detail {
 
-inline void check(QkStatus st, QkError *raw_err) {
+inline void check(QkStatus st, QkError *&raw_err) {
+    // Take `raw_err` by lvalue reference so callers like
+    // `detail::check(qk_foo(..., &err), err)` do not depend on unspecified
+    // C++ function-argument evaluation order (GCC evaluates `err` before
+    // `qk_foo` writes `&err` when passed by value).
     ErrorPtr err(raw_err);
+    raw_err = nullptr;
     if (st == QK_STATUS_OK) {
         return;
     }
@@ -342,6 +347,11 @@ inline void check(QkStatus st, QkError *raw_err) {
                 "error: status " + std::to_string(st),
                 false,
                 {});
+}
+
+inline void check(QkStatus st, std::nullptr_t) {
+    QkError *none = nullptr;
+    check(st, none);
 }
 
 } // namespace detail

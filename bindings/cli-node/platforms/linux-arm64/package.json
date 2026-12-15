@@ -1,6 +1,6 @@
 {
   "name": "@qasmkit/cli-linux-arm64",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "QasmKit CLI for Linux ARM64 (glibc)",
   "os": ["linux"],
   "cpu": ["arm64"],

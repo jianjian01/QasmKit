@@ -1,6 +1,0 @@
-QASMKIT_1 {
-    global:
-        qk_*;
-    local:
-        *;
-};
