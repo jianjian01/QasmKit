@@ -1,6 +1,6 @@
 # AGENTS.md
 
-QasmKit 为量子 SDK、编译器和开发工具提供 OpenQASM 2 与 OpenQASM 3 前端。Rust 核心由库组成，同一 workspace 还包含独立 CLI 和 Python 绑定。
+QasmKit 为量子 SDK、编译器和开发工具提供 OpenQASM 2 与 OpenQASM 3 前端。Rust 核心由库组成，同一 workspace 还包含独立 CLI，以及 Python、WebAssembly 和 C / C++ 绑定。
 
 ## 动态多智能体协作
 
@@ -13,10 +13,12 @@ QasmKit 为量子 SDK、编译器和开发工具提供 OpenQASM 2 与 OpenQASM 3
 
 开发时先跑相关 crate 的测试，交付前运行全量检查。
 
-- 用 `cargo test --locked -p <crate>` 测试单包。CLI 和 Python 绑定分别对应 `qasmkit-cli` 和 `qasmkit-python`。
+- 用 `cargo test --locked -p <crate>` 测试单包。CLI、Python、WASM 和 C / C++ 绑定分别对应 `qasmkit-cli`、`qasmkit-python`、`qasmkit-wasm` 和 `qasmkit-c`。
 - 用 `cargo test --locked --workspace`、`cargo clippy --locked --workspace --all-targets` 和 `cargo fmt --all -- --check` 做全量检查。
 - 修改 Rust API 文档后运行 `cargo doc --locked --workspace --no-deps`。修改 README 或 `docs/` 的 Rust、CLI 示例后，在有 Bash 的环境中运行 `python3 scripts/verify-doc-examples.py`。
 - 修改 Python 绑定、示例或打包内容时，按 [Python 教程的维护者验证](docs/python.md#维护者验证)构建并测试已安装的 wheel。
+- 修改 WebAssembly 绑定或示例时，按 [WebAssembly 指南的维护者验证](docs/wasm.md#维护者验证)检查双目标构建、Node.js 测试、文档示例与 WASI Preview 2 组件。
+- 修改 C / C++ 绑定、公开 FFI 签名或示例时，按 [C / C++ 教程的维护者验证](docs/c-cpp.md#维护者验证)校验头文件无漂移、运行 `--features test-hooks` 测试并通过 CMake / CTest 验证 C11 与 C++17。
 
 ## Workspace 边界
 
@@ -30,14 +32,16 @@ QasmKit 为量子 SDK、编译器和开发工具提供 OpenQASM 2 与 OpenQASM 3
 - `qasmkit`（根 crate）：统一导出核心子 crate（`common` / `ir` / `qasm2` / `qasm3`），承载跨语言工作流编排。具体语言的解析、语义、生成、IR 转换与仿真由相应子 crate 实现。
 - `qasmkit-cli`（`crates/cli`）提供 `qasmkit` 可执行文件，负责命令行参数、文件输入输出和包含文件解析。Unix 文件访问使用 `rustix`。
 - `qasmkit-python`（`bindings/python`）通过 PyO3 构建 Python 扩展，负责 Python API、数据转换和打包。
-- CLI 和 Python 绑定直接调用各核心 crate 的解析、转换和仿真接口。
+- `qasmkit-wasm`（`bindings/wasm`）通过 `wasm-bindgen` / `wit-bindgen` 构建 JS/TS 与 WASI Preview 2 绑定。
+- `qasmkit-c`（`bindings/c`）提供 C11 稳定 ABI（`cdylib` / `staticlib`，头文件由 `cbindgen` 生成）与 Header-only C++17 封装，并附带 CMake / `pkg-config` 集成。
+- CLI 与各语言绑定直接调用核心 crate 的解析、转换和仿真接口。
 - 各 crate 显式声明直接使用的依赖，禁止通过 IR 转导公共基础设施来规避直接依赖。
 
 ## 关键设计约束
 
 - **双版本解耦**：不要共用一套 Lexer / Parser / AST 硬兼容 QASM 2 与 3；改为在各自 crate 中独立实现，因为 OpenQASM 3 并非 2.0 的严格超集。
 - **手写前端**：不要引入生成式解析器框架（如 `pest` / `lalrpop` / `antlr`）；改为手写 Lexer + 递归下降 / Pratt Parser，以保证错误恢复质量与精确源码位置。
-- **无 panic 与显式资源预算**：面向任意非法 OpenQASM / IR 输入，不要在库代码中触发 `panic!`（避免无不变式保障的 `unwrap()` / `expect()`）；前端收集诊断信息并尽量继续恢复解析，IR 与仿真器在分配和执行前落实显式内存/工作量预算与可失败分配，并保持 `#![forbid(unsafe_code)]`。
+- **无 panic 与显式资源预算**：面向任意非法 OpenQASM / IR 输入，不要在库代码中触发 `panic!`（避免无不变式保障的 `unwrap()` / `expect()`）；前端收集诊断信息并尽量继续恢复解析，IR 与仿真器在分配和执行前落实显式内存/工作量预算与可失败分配。核心库保持 `#![forbid(unsafe_code)]`；C ABI 绑定（`qasmkit-c`）的 `unsafe` 仅限于 FFI 边界，并通过 `catch_unwind` 阻止 panic 跨语言展开。
 - **无磁盘强耦合**：不要在解析器、标准库加载或仿真器中直接硬编码 `std::fs` 读取；改为通过 `include` 解析抽象注入并内嵌标准库文件，以兼容 WASM 与无文件系统环境。
 - **跨语言复用友好**：不要在公开 AST、诊断或配置类型中外泄复杂生命周期；改为使用清晰的所有权与值语义，便于后续接入 PyO3 / WASM / C ABI。
 - **Workspace 依赖统一**：不要在子 crate 中硬编码 `version`、`edition` 或重复声明公共依赖；改为继承根 `Cargo.toml` 的 `[workspace.package]` 与 `[workspace.dependencies]`。

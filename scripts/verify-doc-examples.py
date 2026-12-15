@@ -76,7 +76,11 @@ def verify_cli(path, text, cli):
 def main():
     os.chdir(Path(__file__).resolve().parents[1])
     rustdoc, cli = build()
-    for path in [Path("README.md"), *sorted(Path("docs").rglob("*.md"))]:
+    for path in [
+        Path("README.md"),
+        *sorted(Path("docs").rglob("*.md")),
+        *sorted(Path("crates").glob("*/README.md")),
+    ]:
         if re.search(r"^```rust\b", path.read_text(encoding="utf-8"), re.M):
             print(f"Testing {path}", flush=True)
             subprocess.run([*rustdoc, path], check=True)

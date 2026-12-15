@@ -183,7 +183,7 @@ static QkIncludeStatus my_include_cb(
     (void)user_data;
     if (path.len == 7 && memcmp(path.ptr, "dyn.inc", 7) == 0) {
         if (qk_include_sink_set_content(sink, cstr("gate dyn_z a { z a; }\n")) != QK_STATUS_OK) {
-            return QK_INCLUDE_ERROR;
+            return QK_INCLUDE_OTHER_ERROR;
         }
         return QK_INCLUDE_FOUND;
     }
@@ -261,7 +261,7 @@ int main() {
 
     auto circ = qasmkit::analyze(src).program().to_ir();
     assert(circ.num_qubits() == 2);
-    assert(circ.profile() == qasmkit::IrProfile::Dynamic);
+    assert(circ.profile() == qasmkit::IrProfile::DynamicFeedback);
 
     // 零拷贝 range-for 遍历 IR 操作与条件分支子块
     for (const auto op : circ.entry_block_view()) {
@@ -290,11 +290,13 @@ int main() {
     iopts.basis = QK_INLINE_BASIS_UNIVERSAL_U_CX;
     auto decomposed = circ.inline_gates(&iopts);
 
-    // 导出为 OpenQASM 3.1
+    // 导出为 OpenQASM 3.1（自动插入 reset q; 以满足 QASM 3 显式初始化契约）
     QkToQasm3Options q3opts = {};
     q3opts.struct_size = sizeof(q3opts);
     assert(qk_to_qasm3_options_init(&q3opts) == QK_STATUS_OK);
     q3opts.version = QK_VERSION_QASM31;
+    q3opts.has_input = true;
+    q3opts.input = QK_LIFT_RESET_TO_ZERO;
     std::string qasm3 = decomposed.to_qasm3(&q3opts);
     assert(qasm3.find("OPENQASM 3.1;") != std::string::npos);
 
@@ -348,8 +350,8 @@ int main() {
     // 以小端 64 位 limb 读取大整数（42 + 0 * 2^64 + 1 * 2^128）
     auto limbs = circ.expr_uint_to_limbs_le(big_e);
     assert(limbs.size() == 3 && limbs[0] == 42u && limbs[1] == 0u && limbs[2] == 1u);
-
-    std::cout << circ.to_qasm3() << '\n';
+    assert(circ.expr_uint_decimal(big_e) == "340282366920938463463374607431768211498");
+    std::cout << "Built circuit with " << circ.num_qubits() << " qubits\n";
     return 0;
 }
 ```

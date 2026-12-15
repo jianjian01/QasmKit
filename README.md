@@ -1,8 +1,10 @@
 # QasmKit
 
+[![Release](https://github.com/jianjian01/QasmKit/actions/workflows/release.yml/badge.svg)](https://github.com/jianjian01/QasmKit/actions/workflows/release.yml)
+
 简体中文 | [English](./README.en.md)
 
-QasmKit 是纯 Rust 实现的 OpenQASM 2.0、3.0 和 3.1 前端与电路工具链。它提供可恢复的解析、语义分析和诊断、语言无关的电路 IR、门内联与基集分解、CPU 仿真，以及 Rust、Python 和命令行入口。
+QasmKit 是纯 Rust 实现的 OpenQASM 2.0、3.0 和 3.1 前端与电路工具链。它提供可恢复的解析、语义分析和诊断、语言无关的电路 IR、门内联与基集分解、CPU 仿真，以及 Rust、Python、WebAssembly、C / C++ 和命令行入口。
 
 如果只需要某个阶段，可以从对应的 crate 或 API 开始；需要端到端流程时，可以直接使用 `qasmkit` crate 或 `qasmkit` CLI。
 
@@ -100,7 +102,7 @@ Python 侧同样提供解析、符号查询、源码改写和前端扩展能力�
 - **构建与生成**：两套方言各有 `ProgramBuilder` 与 `emit` / `emit_resolved`，用于程序化构造和规范化输出源码。
 - **IR 转换与变换**：`to_ir`、`from_ir` 负责语言前端与 IR 之间的转换；根 crate 还提供 `qasmkit::to_ir`、`qasm2_to_qasm3`、`qasm3_to_qasm2` 和 `normalize` 一步式入口。IR 支持校验、门内联、基集分解、能力查询和电路统计。
 - **CPU 仿真**：`qasmkit-sim` 提供态向量演化、Pauli 期望值、静态与动态采样、Clifford 稳定子采样和参数扫描。
-- **命令行与 Python**：CLI 覆盖检查、统计、采样、态向量、期望值、规范化、展开、分解和方言转换；Python 绑定提供从源码分析到仿真和图改写的一致接口。
+- **命令行与多语言绑定**：CLI 覆盖检查、统计、采样、态向量、期望值、规范化、展开、分解和方言转换；Python、WebAssembly（JS/TS 与 WASI Preview 2）和 C11 / C++17 绑定提供从源码分析、IR 构造到仿真的一致接口。
 
 ## 前端分析与诊断
 
@@ -166,6 +168,8 @@ bell q[0], q[1];
 | 在终端或 CI 中检查、转换、统计或采样 | [命令行指南](https://github.com/jianjian01/QasmKit/blob/main/docs/cli.md) |
 | 在 Rust 中分析、构建或运行电路 | [Rust 快速上手](https://github.com/jianjian01/QasmKit/blob/main/docs/getting-started.md) |
 | 在 Python 中处理源码、编辑或采样 | [Python 教程](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md) |
+| 在浏览器、Node.js 或 WASI 中分析、转换或仿真电路 | [WebAssembly 指南](https://github.com/jianjian01/QasmKit/blob/main/docs/wasm.md) |
+| 在 C11 或 C++17 项目中分析、遍历 IR 或运行仿真器 | [C / C++ 教程](https://github.com/jianjian01/QasmKit/blob/main/docs/c-cpp.md) |
 | 理解 IR、做门内联或基集分解 | [IR 指南](https://github.com/jianjian01/QasmKit/blob/main/docs/ir.md) |
 | 运行态向量、采样、期望值或参数扫描 | [CPU 仿真指南](https://github.com/jianjian01/QasmKit/blob/main/docs/sim.md) |
 | 查看全部指南和参考资料 | [文档索引](https://github.com/jianjian01/QasmKit/blob/main/docs/README.md) |
@@ -183,8 +187,10 @@ bell q[0], q[1];
 | `qasmkit-sim` | 独立 Rust 依赖，提供态向量、Pauli 期望值、静态与动态采样、Clifford 稳定子采样及参数扫描 |
 | `qasmkit-cli` | 构建 `qasmkit` 可执行文件 |
 | `qasmkit-python` | PyO3 绑定，构建 Python 的 `qasmkit` 包 |
+| `qasmkit-wasm` | WebAssembly 绑定，面向 JS/TS（浏览器 / Node.js / Edge）与 WASI Preview 2 |
+| `qasmkit-c` | C11 稳定 ABI（动态/静态库）与 Header-only C++17 封装，附带 CMake / `pkg-config` 集成 |
 
-Rust 核心库只依赖标准库和工作区内的 crate。Unix 上的 CLI 通过 `rustix` 访问文件；Python 绑定通过 PyO3 接入核心库。
+Rust 核心库只依赖标准库和工作区内的 crate。Unix 上的 CLI 通过 `rustix` 访问文件；Python、WASM 和 C / C++ 绑定各自通过 PyO3、`wasm-bindgen` / `wit-bindgen` 和 C11 FFI 接入核心库。
 
 ## 开发验证
 
@@ -196,7 +202,7 @@ cargo doc --locked --workspace --no-deps
 python3 scripts/verify-doc-examples.py
 ```
 
-Python wheel 的构建、安装和验证见 [Python 教程](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md)。参与项目开发时，请先阅读 [AGENTS.md](https://github.com/jianjian01/QasmKit/blob/main/AGENTS.md)。
+Python wheel、WebAssembly 产物和 C / C++ 绑定的构建与验证分别见 [Python 教程](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md)、[WebAssembly 指南](https://github.com/jianjian01/QasmKit/blob/main/docs/wasm.md) 和 [C / C++ 教程](https://github.com/jianjian01/QasmKit/blob/main/docs/c-cpp.md)。参与项目开发时，请先阅读 [AGENTS.md](https://github.com/jianjian01/QasmKit/blob/main/AGENTS.md)。
 
 ## 参考项目
 

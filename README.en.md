@@ -1,8 +1,10 @@
 # QasmKit
 
+[![Release](https://github.com/jianjian01/QasmKit/actions/workflows/release.yml/badge.svg)](https://github.com/jianjian01/QasmKit/actions/workflows/release.yml)
+
 [简体中文](./README.md) | English
 
-QasmKit is a pure-Rust OpenQASM 2.0, 3.0, and 3.1 frontend and circuit toolchain. It provides error-recovering parsing, semantic analysis and diagnostics, a language-independent circuit IR, gate inlining and basis decomposition, CPU simulation, and Rust, Python, and CLI entry points.
+QasmKit is a pure-Rust OpenQASM 2.0, 3.0, and 3.1 frontend and circuit toolchain. It provides error-recovering parsing, semantic analysis and diagnostics, a language-independent circuit IR, gate inlining and basis decomposition, CPU simulation, and Rust, Python, WebAssembly, C / C++, and CLI entry points.
 
 You can adopt only the stage you need via individual crates or APIs, or use the `qasmkit` crate / `qasmkit` CLI for end-to-end workflows.
 
@@ -100,7 +102,7 @@ The Python package also exposes parsing, symbol inspection, source editing, and 
 - **Construction & Emission**: Each dialect provides `ProgramBuilder` and `emit` / `emit_resolved` for programmatic AST construction and canonical source generation.
 - **IR Conversion & Transforms**: `to_ir` and `from_ir` convert between dialect frontends and IR; the root crate also provides one-step helpers (`qasmkit::to_ir`, `qasm2_to_qasm3`, `qasm3_to_qasm2`, `normalize`). The IR supports verification, gate inlining, basis decomposition, capability queries, and circuit statistics.
 - **CPU Simulation**: `qasmkit-sim` provides statevector evolution, Pauli expectation values, static and dynamic sampling, Clifford stabilizer sampling, and parameter sweeps.
-- **CLI & Python**: The CLI covers checking, statistics, sampling, statevector, expectation values, normalization, expansion, decomposition, and dialect conversion; the Python bindings expose a unified API from source analysis to simulation and circuit rewriting.
+- **CLI & Language Bindings**: The CLI covers checking, statistics, sampling, statevector, expectation values, normalization, expansion, decomposition, and dialect conversion; Python, WebAssembly (JS/TS and WASI Preview 2), and C11 / C++17 bindings expose a consistent API from source analysis and IR construction to simulation.
 
 ## Frontend Analysis & Diagnostics
 
@@ -166,6 +168,8 @@ Detailed compatibility matrices, conversion rules, and rejection lists:
 | Check, convert, inspect, or sample from a terminal or CI | [CLI Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/cli.md) |
 | Analyze, construct, or run circuits in Rust | [Rust Getting Started](https://github.com/jianjian01/QasmKit/blob/main/docs/getting-started.md) |
 | Process source, edit code, or sample in Python | [Python Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md) |
+| Analyze, convert, or simulate circuits in browsers, Node.js, or WASI | [WebAssembly Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/wasm.md) |
+| Analyze, traverse IR, or run simulations from C11 or C++17 | [C / C++ Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/c-cpp.md) |
 | Understand the IR, gate inlining, or basis decomposition | [IR Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/ir.md) |
 | Run statevector, sampling, expectation values, or parameter sweeps | [CPU Simulation Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/sim.md) |
 | Browse all guides and references | [Documentation Index](https://github.com/jianjian01/QasmKit/blob/main/docs/README.md) |
@@ -183,8 +187,10 @@ To inspect Rust types, method signatures, and diagnostics locally, run `cargo do
 | `qasmkit-sim` | Standalone Rust dependency for statevector, Pauli expectation, static/dynamic sampling, Clifford stabilizer sampling, and parameter sweeps |
 | `qasmkit-cli` | Builds the `qasmkit` CLI executable |
 | `qasmkit-python` | PyO3 bindings building the Python `qasmkit` package |
+| `qasmkit-wasm` | WebAssembly bindings for JS/TS (browsers / Node.js / Edge) and WASI Preview 2 |
+| `qasmkit-c` | Stable C11 ABI (`cdylib` / `staticlib`) and header-only C++17 wrapper with CMake / `pkg-config` integration |
 
-The core Rust libraries depend only on `std` and workspace crates. The CLI uses `rustix` for Unix file access, and the Python bindings connect to the core crates via PyO3.
+The core Rust libraries depend only on `std` and workspace crates. The CLI uses `rustix` for Unix file access; the Python, WASM, and C / C++ bindings connect to the core crates via PyO3, `wasm-bindgen` / `wit-bindgen`, and the C11 FFI respectively.
 
 ## Development & Verification
 
@@ -196,7 +202,7 @@ cargo doc --locked --workspace --no-deps
 python3 scripts/verify-doc-examples.py
 ```
 
-For building, installing, and testing Python wheels, see the [Python Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md). Contributors should review [AGENTS.md](https://github.com/jianjian01/QasmKit/blob/main/AGENTS.md) first.
+For building and verifying Python wheels, WebAssembly artifacts, and C / C++ bindings, see the [Python Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/python.md), [WebAssembly Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/wasm.md), and [C / C++ Guide](https://github.com/jianjian01/QasmKit/blob/main/docs/c-cpp.md). Contributors should review [AGENTS.md](https://github.com/jianjian01/QasmKit/blob/main/AGENTS.md) first.
 
 ## References
 
