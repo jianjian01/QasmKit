@@ -1,0 +1,25 @@
+{
+  "normalize_qasm2": {
+    "input": "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\nh   q[0];\ncx q[0],q[1];\n",
+    "mustContain": ["OPENQASM 2.0;", "include \"qelib1.inc\";", "h q[0];", "cx q[0], q[1];"]
+  },
+  "qasm2_to_qasm3": {
+    "input": "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c[2];\nh q[0];\ncx q[0], q[1];\nmeasure q[0] -> c[0];\nmeasure q[1] -> c[1];\n",
+    "mustContain": ["OPENQASM 3.0;", "qubit[2] q;", "h q[0];", "cx q[0], q[1];"]
+  },
+  "qasm3_to_qasm2": {
+    "input": "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nbit[2] c;\nreset q;\nh q[0];\ncx q[0], q[1];\nc = measure q;\n",
+    "mustContain": ["OPENQASM 2.0;", "qreg q[2];", "creg c[2];"]
+  },
+  "inline_user_gate": {
+    "input": "OPENQASM 2.0;\ninclude \"qelib1.inc\";\ngate bell a, b { h a; cx a, b; }\nqreg q[2];\nbell q[0], q[1];\n",
+    "expectBeforeUserGateDefs": 1,
+    "expectAfterUserGateDefs": 0
+  },
+  "parameterized_sweep": {
+    "input": "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nry(0.0) q[0];\n",
+    "angles": [0.0, 1.5707963267948966, 3.141592653589793],
+    "expectedZ": [1.0, 0.0, -1.0],
+    "tolerance": 1e-12
+  }
+}

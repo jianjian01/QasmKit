@@ -36,3 +36,8 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 /bindings/python/dist/
+
+# WASM bindings
+/bindings/wasm/js/pkg/
+/bindings/wasm/js/LICENSE
+/bindings/wasm/js/LICENSE-UNICODE

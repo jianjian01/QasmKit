@@ -1,0 +1,452 @@
+package qasmkit:qasmkit@0.1.0;
+
+interface types {
+    enum version {
+        qasm20,
+        qasm30,
+        qasm31,
+    }
+
+    enum error-phase {
+        invalid-input,
+        parse,
+        semantic,
+        lower,
+        verify,
+        stats,
+        inline,
+        lift,
+        emit,
+        compile,
+        simulate,
+        budget,
+    }
+
+    enum severity {
+        error,
+        warning,
+        note,
+    }
+
+    enum label-style {
+        primary,
+        secondary,
+    }
+
+    record utf16-position {
+        line: u32,
+        character: u32,
+    }
+
+    record diagnostic-span {
+        source-id: string,
+        filename: string,
+        start-byte: u32,
+        end-byte: u32,
+        start-utf16: utf16-position,
+        end-utf16: utf16-position,
+    }
+
+    record diagnostic-label {
+        style: label-style,
+        message: option<string>,
+        span: option<diagnostic-span>,
+    }
+
+    record diagnostic {
+        severity: severity,
+        code: option<string>,
+        message: string,
+        labels: list<diagnostic-label>,
+        notes: list<string>,
+    }
+
+    record qasm-error {
+        phase: error-phase,
+        message: string,
+        diagnostics: list<diagnostic>,
+        diagnostics-truncated: bool,
+        rendered: string,
+    }
+
+    enum ir-profile {
+        pure-unitary,
+        static-circuit,
+        dynamic-feedback,
+        full-hybrid,
+    }
+
+    variant depth-estimate {
+        exact(u64),
+        dynamic,
+    }
+
+    record qreg-info {
+        name: string,
+        offset: u32,
+        length: u32,
+    }
+
+    record gate-count {
+        name: string,
+        count: u64,
+    }
+
+    record circuit-stats {
+        num-qubits: u32,
+        num-qregs: u64,
+        num-clbits: u64,
+        num-vars: u64,
+        num-gate-defs: u64,
+        num-opaque-defs: u64,
+        num-blocks: u64,
+        total-ops: u64,
+        standard-gate-counts: list<gate-count>,
+        user-gate-counts: list<gate-count>,
+        single-qubit-gates: u64,
+        two-qubit-gates: u64,
+        multi-qubit-gates: u64,
+        measure-count: u64,
+        reset-count: u64,
+        barrier-count: u64,
+        control-flow-ops: u64,
+        depth: depth-estimate,
+        profile: ir-profile,
+        requirements: list<string>,
+    }
+}
+
+interface ir {
+    use types.{version, qasm-error, ir-profile, qreg-info, circuit-stats};
+
+    record stats-options {
+        max-work: option<u64>,
+    }
+
+    variant inline-basis {
+        all-standard,
+        universal-u-cx,
+        custom(list<string>),
+    }
+
+    record inline-options {
+        basis: inline-basis,
+        allow-opaque: option<bool>,
+        max-inlined-ops: option<u64>,
+        max-call-depth: option<u64>,
+        max-pow-unroll: option<u32>,
+        max-generated-exprs: option<u64>,
+        max-work: option<u64>,
+        prune-unused-gates: option<bool>,
+    }
+
+    enum u-gate-convention {
+        qiskit,
+        spec-su2,
+    }
+
+    record to-qasm2-options {
+        u-convention: option<u-gate-convention>,
+        drop-uncontrolled-gphase: option<bool>,
+        synthesize-standard-gate-defs: option<bool>,
+        max-statements: option<u64>,
+        max-work: option<u64>,
+        max-barrier-qubits: option<u64>,
+        max-bytes: option<u64>,
+    }
+
+    enum lift-input {
+        require-reset,
+        host-prepared,
+        reset-to-zero,
+    }
+
+    record to-qasm3-options {
+        version: option<version>,
+        input: option<lift-input>,
+        max-bytes: option<u64>,
+        max-work: option<u64>,
+    }
+
+    variant gate-modifier {
+        inv,
+        pow(f64),
+        ctrl(list<u32>),
+        neg-ctrl(list<u32>),
+    }
+
+    record verify-options {
+        max-ops: option<u64>,
+        max-work: option<u64>,
+        max-operands: option<u64>,
+        max-expr-nodes: option<u64>,
+        max-expr-depth: option<u64>,
+    }
+
+    resource circuit {
+        num-qubits: func() -> u32;
+        num-clbits: func() -> u64;
+        profile: func() -> ir-profile;
+        requirements: func() -> list<string>;
+        qregs: func() -> list<qreg-info>;
+        physical-qubit: func(logical: u32) -> result<option<u32>, qasm-error>;
+        stats: func(options: option<stats-options>) -> result<circuit-stats, qasm-error>;
+        inline-gates: func(options: option<inline-options>) -> result<circuit, qasm-error>;
+        to-qasm2: func(options: option<to-qasm2-options>) -> result<string, qasm-error>;
+        to-qasm3: func(options: option<to-qasm3-options>) -> result<string, qasm-error>;
+    }
+
+    resource circuit-builder {
+        constructor();
+        add-qreg: func(name: string, length: u32) -> result<u32, qasm-error>;
+        qubit: func(reg-id: u32, index: u32) -> result<u32, qasm-error>;
+        add-bit: func(name: string) -> result<u32, qasm-error>;
+        add-bit-reg: func(name: string, length: u32) -> result<u32, qasm-error>;
+        gate: func(gate-name: string, params: list<f64>, qubits: list<u32>, modifiers: list<gate-modifier>) -> result<_, qasm-error>;
+        measure: func(qubit: u32, var-id: option<u32>, bit-index: option<u32>) -> result<_, qasm-error>;
+        reset: func(qubit: u32) -> result<_, qasm-error>;
+        barrier: func(qubits: option<list<u32>>) -> result<_, qasm-error>;
+        build: func(options: option<verify-options>) -> result<circuit, qasm-error>;
+    }
+}
+
+interface frontend {
+    use types.{version, diagnostic, qasm-error};
+    use ir.{circuit, to-qasm2-options, to-qasm3-options};
+
+    enum analyze-mode {
+        strict,
+        relaxed,
+    }
+
+    record input-limits {
+        max-bytes: option<u64>,
+        max-total-include-bytes: option<u64>,
+        max-includes: option<u32>,
+        max-diagnostics: option<u32>,
+    }
+
+    record analyze-options {
+        version: option<version>,
+        filename: option<string>,
+        source-id: option<string>,
+        mode: option<analyze-mode>,
+        includes: list<tuple<string, string>>,
+        limits: option<input-limits>,
+    }
+
+    record lower-options {
+        max-ops: option<u64>,
+        max-work: option<u64>,
+        allow-uninitialized: option<bool>,
+    }
+
+    record emit-options {
+        inline-includes: option<bool>,
+        preserve-stdlib-include: option<bool>,
+        max-bytes: option<u64>,
+    }
+
+    record convert-options {
+        analyze: option<analyze-options>,
+        lower: option<lower-options>,
+        to-qasm2: option<to-qasm2-options>,
+        to-qasm3: option<to-qasm3-options>,
+    }
+
+    resource program {
+        version: func() -> version;
+        to-ir: func(options: option<lower-options>) -> result<circuit, qasm-error>;
+        emit: func(options: option<emit-options>) -> result<string, qasm-error>;
+    }
+
+    resource analysis-result {
+        ok: func() -> bool;
+        version: func() -> option<version>;
+        diagnostics: func() -> list<diagnostic>;
+        diagnostics-truncated: func() -> bool;
+        render-diagnostics: func(rich: bool) -> string;
+        take-program: func() -> option<program>;
+    }
+
+    detect-version: func(source: string) -> option<version>;
+    analyze: func(source: string, options: option<analyze-options>) -> result<analysis-result, qasm-error>;
+    normalize: func(source: string, analyze-options: option<analyze-options>, emit-options: option<emit-options>) -> result<string, qasm-error>;
+    qasm2-to-qasm3: func(source: string, options: option<convert-options>) -> result<string, qasm-error>;
+    qasm3-to-qasm2: func(source: string, options: option<convert-options>) -> result<string, qasm-error>;
+}
+
+interface sim {
+    use types.{qasm-error};
+    use ir.{circuit};
+
+    enum precision {
+        double,
+        single,
+    }
+
+    enum output-kind {
+        statevector,
+        samples,
+        stabilizer-samples,
+    }
+
+    enum sample-algorithm-request {
+        auto,
+        statevector,
+        stabilizer,
+    }
+
+    enum pauli {
+        i,
+        x,
+        y,
+        z,
+    }
+
+    record pauli-op {
+        qubit: u32,
+        op: pauli,
+    }
+
+    record pauli-term {
+        coeff: f64,
+        ops: list<pauli-op>,
+    }
+
+    record compile-options {
+        precision: option<precision>,
+        fusion: option<bool>,
+        cache-prefix: option<bool>,
+        stabilizer-joint: option<bool>,
+        compress-qubits: option<bool>,
+        split-components: option<bool>,
+        max-instructions: option<u64>,
+        max-work: option<u64>,
+    }
+
+    record resource-limits {
+        max-threads: option<u32>,
+        max-bytes: option<u64>,
+        max-shots: option<u64>,
+        max-output-bytes: option<u64>,
+        max-execution-work: option<u64>,
+    }
+
+    record run-options {
+        shots: u64,
+        seed: option<u64>,
+        memory: option<bool>,
+    }
+
+    record classical-register-layout {
+        name: string,
+        offset: u64,
+        width: u64,
+    }
+
+    record sample-metadata {
+        precision: precision,
+        threads: u32,
+        shots: u64,
+        seed: u64,
+        rng: string,
+        algorithm: string,
+        num-qubits: u32,
+        execution-width: u32,
+        evolutions: u64,
+    }
+
+    record sample-result {
+        layout: list<classical-register-layout>,
+        counts: list<tuple<string, u64>>,
+        memory: option<list<string>>,
+        metadata: sample-metadata,
+    }
+
+    record resource-estimate {
+        precision: precision,
+        threads: u32,
+        worker-bytes: u64,
+        prefix-bytes: u64,
+        plan-bytes: u64,
+        state-bytes: u64,
+        shots: u64,
+        algorithm: option<string>,
+        classical-bytes: u64,
+        measurement-bytes: u64,
+        index-bytes: u64,
+        layout-bytes: u64,
+        counts-bytes: u64,
+        memory-bytes: u64,
+        output-bytes: u64,
+        peak-bytes: u64,
+        execution-work: u64,
+        within-limits: bool,
+    }
+
+    resource execution-plan {
+        output-kind: func() -> output-kind;
+        num-qubits: func() -> u32;
+        num-clbits: func() -> u64;
+        execution-width: func() -> u32;
+        precision: func() -> precision;
+    }
+
+    resource parameterized-plan {
+        num-parameters: func() -> u32;
+        output-kind: func() -> output-kind;
+        num-qubits: func() -> u32;
+        num-clbits: func() -> u64;
+        precision: func() -> precision;
+        bind: func(values: list<f64>) -> result<_, qasm-error>;
+    }
+
+    resource simulator {
+        constructor(compile: option<compile-options>, limits: option<resource-limits>);
+        compile: func(c: borrow<circuit>, output: output-kind) -> result<execution-plan, qasm-error>;
+        estimate-resources: func(plan: borrow<execution-plan>) -> result<resource-estimate, qasm-error>;
+        estimate-run-resources: func(plan: borrow<execution-plan>, options: run-options) -> result<resource-estimate, qasm-error>;
+        run: func(plan: borrow<execution-plan>, options: run-options) -> result<sample-result, qasm-error>;
+        sample: func(c: borrow<circuit>, options: run-options, algorithm: option<sample-algorithm-request>) -> result<sample-result, qasm-error>;
+        expectation: func(plan: borrow<execution-plan>, terms: list<pauli-term>) -> result<f64, qasm-error>;
+        expectation-batch: func(plans: list<borrow<execution-plan>>, terms: list<pauli-term>) -> result<list<f64>, qasm-error>;
+        compile-parameterized: func(c: borrow<circuit>, output: output-kind) -> result<parameterized-plan, qasm-error>;
+        run-parameterized: func(plan: borrow<parameterized-plan>, options: run-options) -> result<sample-result, qasm-error>;
+        expectation-parameterized: func(plan: borrow<parameterized-plan>, terms: list<pauli-term>) -> result<f64, qasm-error>;
+        sweep-expectation: func(plan: borrow<parameterized-plan>, flat-params: list<f64>, terms: list<pauli-term>) -> result<list<f64>, qasm-error>;
+    }
+
+    resource statevector {
+        zero: static func(num-qubits: u32, limits: option<resource-limits>) -> result<statevector, qasm-error>;
+        num-qubits: func() -> u32;
+        apply: func(gate-name: string, params: list<f64>, qubits: list<u32>) -> result<_, qasm-error>;
+        measure: func(qubit: u32, threshold: f64) -> result<bool, qasm-error>;
+        reset: func(qubit: u32, threshold: f64) -> result<_, qasm-error>;
+        sample: func(qubits: list<u32>, options: run-options) -> result<sample-result, qasm-error>;
+        probability: func(basis-index: u64) -> result<f64, qasm-error>;
+        probabilities: func() -> result<list<f64>, qasm-error>;
+        amplitudes: func() -> result<list<f64>, qasm-error>;
+        expectation: func(terms: list<pauli-term>) -> result<f64, qasm-error>;
+    }
+
+    resource statevector32 {
+        zero: static func(num-qubits: u32, limits: option<resource-limits>) -> result<statevector32, qasm-error>;
+        num-qubits: func() -> u32;
+        apply: func(gate-name: string, params: list<f64>, qubits: list<u32>) -> result<_, qasm-error>;
+        measure: func(qubit: u32, threshold: f64) -> result<bool, qasm-error>;
+        reset: func(qubit: u32, threshold: f64) -> result<_, qasm-error>;
+        sample: func(qubits: list<u32>, options: run-options) -> result<sample-result, qasm-error>;
+        probability: func(basis-index: u64) -> result<f64, qasm-error>;
+        probabilities: func() -> result<list<f64>, qasm-error>;
+        amplitudes: func() -> result<list<f32>, qasm-error>;
+        expectation: func(terms: list<pauli-term>) -> result<f64, qasm-error>;
+    }
+}
+
+world qasmkit {
+    export types;
+    export ir;
+    export frontend;
+    export sim;
+}

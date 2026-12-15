@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "qasm2_bell_state",
+      "source": "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c[2];\nh q[0];\ncx q[0], q[1];\nmeasure q[0] -> c[0];\nmeasure q[1] -> c[1];\n",
+      "expectedVersion": "2.0",
+      "expectedOk": true,
+      "expectedNumQubits": 2,
+      "expectedNumClbits": 2,
+      "expectedProfile": "static",
+      "expectedDepthExact": 3,
+      "expectedRequirements": ["measure"],
+      "sample": {
+        "shots": 256,
+        "seed": 42,
+        "algorithm": "auto",
+        "allowedBitstrings": ["00", "11"]
+      },
+      "expectation": {
+        "terms": [
+          {
+            "coeff": 1.0,
+            "ops": [
+              { "qubit": 0, "op": "Z" },
+              { "qubit": 1, "op": "Z" }
+            ]
+          }
+        ],
+        "expected": 1.0,
+        "tolerance": 1e-12
+      }
+    },
+    {
+      "name": "qasm3_bell_state_pure_unitary",
+      "source": "OPENQASM 3.1;\ninclude \"stdgates.inc\";\nqubit[2] q;\nreset q;\nh q[0];\ncx q[0], q[1];\n",
+      "expectedVersion": "3.1",
+      "expectedOk": true,
+      "expectedNumQubits": 2,
+      "expectedNumClbits": 0,
+      "expectedProfile": "dynamic_feedback",
+      "expectedDepthExact": 3,
+      "expectedRequirements": ["reset"],
+      "expectation": {
+        "terms": [
+          {
+            "coeff": 1.0,
+            "ops": [
+              { "qubit": 0, "op": "X" },
+              { "qubit": 1, "op": "X" }
+            ]
+          }
+        ],
+        "expected": 1.0,
+        "tolerance": 1e-12
+      }
+    },
+    {
+      "name": "qasm2_semantic_error_utf16",
+      "source": "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n// 😀 comment\nqreg q[1];\nh q[5];\n",
+      "expectedVersion": "2.0",
+      "expectedOk": false,
+      "expectedDiagCode": "Q2S007",
+      "expectedLineUtf16": 4
+    },
+    {
+      "name": "qasm2_virtual_include",
+      "source": "OPENQASM 2.0;\ninclude \"defs.inc\";\nqreg q[1];\ncreg c[1];\nmyx q[0];\nmeasure q[0] -> c[0];\n",
+      "includes": {
+        "defs.inc": "gate myx a { U(pi, 0, pi) a; }\n"
+      },
+      "expectedVersion": "2.0",
+      "expectedOk": true,
+      "expectedNumQubits": 1,
+      "expectedNumClbits": 1,
+      "expectedProfile": "static",
+      "sample": {
+        "shots": 64,
+        "seed": 7,
+        "algorithm": "statevector",
+        "allowedBitstrings": ["1"]
+      }
+    }
+  ]
+}

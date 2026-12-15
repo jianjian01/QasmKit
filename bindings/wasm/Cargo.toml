@@ -1,0 +1,30 @@
+[package]
+name = "qasmkit-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly (JS/TS and WASI Preview 2 Component) bindings for QasmKit"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+js = ["dep:wasm-bindgen", "dep:js-sys", "dep:serde", "dep:serde-wasm-bindgen"]
+wasi = ["dep:wit-bindgen"]
+
+[dependencies]
+qasmkit-common.workspace = true
+qasmkit-ir.workspace = true
+qasmkit-qasm2.workspace = true
+qasmkit-qasm3.workspace = true
+qasmkit-sim.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde-wasm-bindgen = { workspace = true, optional = true }
+wit-bindgen = { workspace = true, optional = true }

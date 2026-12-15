@@ -1,0 +1,31 @@
+{
+  "name": "qasmkit",
+  "version": "0.1.0-alpha.0",
+  "description": "WebAssembly bindings for QasmKit (OpenQASM 2/3 frontend, IR, and quantum circuit simulator)",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "default": "./src/index.mjs"
+    },
+    "./worker": {
+      "default": "./src/worker.mjs"
+    },
+    "./wasm": "./pkg/qasmkit_wasm_bg.wasm"
+  },
+  "files": [
+    "src/",
+    "pkg/",
+    "LICENSE",
+    "LICENSE-UNICODE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jianjian01/QasmKit.git",
+    "directory": "bindings/wasm/js"
+  },
+  "scripts": {
+    "test": "node --test tests/m1.test.mjs tests/m2.test.mjs"
+  },
+  "license": "Apache-2.0"
+}
