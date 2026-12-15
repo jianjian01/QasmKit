@@ -10,6 +10,7 @@ QasmKit 可以帮你从源码拿到语法树、符号和诊断，也能把可转
 | 在 Rust 中分析 QASM 2 或 QASM 3，构建或采样一个电路 | [Rust 快速上手](./getting-started.md) |
 | 在 Python 中处理源码、查询符号或运行电路 | [Python 教程](./python.md) |
 | 在浏览器、Node.js 或 WASI 中分析、转换或仿真电路 | [WebAssembly 指南](./wasm.md) |
+| 在 C11 或 C++17 项目中分析、遍历 IR 或运行仿真器 | [C / C++ 指南](./c-cpp.md) |
 | 为 IDE 或 Linter 选择入口，理解分析通过后还能做什么 | [核心概念](./concepts.md) |
 
 ## Rust 前端指南

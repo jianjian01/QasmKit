@@ -1,0 +1,47 @@
+@PACKAGE_INIT@
+
+set_and_check(_qasmkit_inc "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set_and_check(_qasmkit_lib "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+set(_qasmkit_bin "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+
+if(NOT TARGET QasmKit::qasmkit)
+    add_library(QasmKit::qasmkit SHARED IMPORTED)
+    set_target_properties(QasmKit::qasmkit PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_qasmkit_inc}"
+    )
+    if(WIN32)
+        set_target_properties(QasmKit::qasmkit PROPERTIES
+            IMPORTED_LOCATION "${_qasmkit_bin}/qasmkit_c.dll"
+            IMPORTED_IMPLIB "${_qasmkit_lib}/qasmkit_c.dll.lib"
+        )
+    elseif(APPLE)
+        set_target_properties(QasmKit::qasmkit PROPERTIES
+            IMPORTED_LOCATION "${_qasmkit_lib}/libqasmkit_c.dylib"
+        )
+    else()
+        set_target_properties(QasmKit::qasmkit PROPERTIES
+            IMPORTED_LOCATION "${_qasmkit_lib}/libqasmkit_c.so"
+        )
+    endif()
+endif()
+
+if(NOT TARGET QasmKit::qasmkit_static)
+    add_library(QasmKit::qasmkit_static STATIC IMPORTED)
+    set_target_properties(QasmKit::qasmkit_static PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_qasmkit_inc}"
+        INTERFACE_COMPILE_DEFINITIONS "QASMKIT_STATIC"
+    )
+    if(WIN32)
+        set_target_properties(QasmKit::qasmkit_static PROPERTIES
+            IMPORTED_LOCATION "${_qasmkit_lib}/qasmkit_c.lib"
+            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;ntdll;bcrypt;advapi32"
+        )
+    else()
+        set_target_properties(QasmKit::qasmkit_static PROPERTIES
+            IMPORTED_LOCATION "${_qasmkit_lib}/libqasmkit_c.a"
+            INTERFACE_LINK_LIBRARIES "m;pthread;dl"
+        )
+    endif()
+endif()
+
+check_required_components(QasmKit)

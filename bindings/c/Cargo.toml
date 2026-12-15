@@ -1,0 +1,34 @@
+[package]
+name = "qasmkit-c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C11 ABI and C++17 header-only bindings for QasmKit"
+publish = false
+
+[lib]
+name = "qasmkit_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+gen-header = ["dep:cbindgen"]
+# Internal test hook for verifying FFI catch_unwind panic isolation.
+# Never enable in release/distribution builds.
+test-hooks = []
+
+[[bin]]
+name = "qasmkit-gen-header"
+path = "src/bin/gen_header.rs"
+required-features = ["gen-header"]
+
+[dependencies]
+qasmkit-common.workspace = true
+qasmkit-ir.workspace = true
+qasmkit-qasm2.workspace = true
+qasmkit-qasm3.workspace = true
+qasmkit-sim.workspace = true
+cbindgen = { workspace = true, optional = true }

@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: qasmkit
+Description: QasmKit OpenQASM 2/3 frontend, IR, and CPU simulator C11/C++17 library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lqasmkit_c
+Libs.private: @QASMKIT_PC_PRIVATE_LIBS@
+Cflags: -I${includedir}

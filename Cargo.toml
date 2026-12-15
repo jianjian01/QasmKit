@@ -34,6 +34,8 @@ members = [
     "crates/qasm3",
     "crates/cli",
     "bindings/python",
+    "bindings/wasm",
+    "bindings/c",
 ]
 resolver = "3"
 
@@ -53,3 +55,16 @@ qasmkit-qasm2 = { version = "=0.1.0-alpha.0", path = "crates/qasm2" }
 qasmkit-qasm3 = { version = "=0.1.0-alpha.0", path = "crates/qasm3" }
 rustix = { version = "1.1", features = ["fs"] }
 pyo3 = { version = "0.29.3", features = ["abi3-py311"] }
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+wit-bindgen = "0.41"
+cbindgen = "0.29"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

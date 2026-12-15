@@ -41,6 +41,7 @@ pub trait Amplitude:
 macro_rules! amplitude {
     ($name:ident, $real:ty, $precision:ident, $doc:literal) => {
         #[doc = $doc]
+        #[repr(C)]
         #[derive(Clone, Copy, Debug, Default, PartialEq)]
         pub struct $name {
             /// Real component.
@@ -1002,5 +1003,20 @@ mod tests {
         assert_eq!(state[1], Complex::phase(0.3));
         assert!((state[3].re - expected.re).abs() < 1e-15);
         assert!((state[3].im - expected.im).abs() < 1e-15);
+    }
+
+    #[test]
+    fn complex_types_have_c_compatible_layout() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<Complex>(), 2 * size_of::<f64>());
+        assert_eq!(align_of::<Complex>(), align_of::<f64>());
+        assert_eq!(offset_of!(Complex, re), 0);
+        assert_eq!(offset_of!(Complex, im), size_of::<f64>());
+
+        assert_eq!(size_of::<Complex32>(), 2 * size_of::<f32>());
+        assert_eq!(align_of::<Complex32>(), align_of::<f32>());
+        assert_eq!(offset_of!(Complex32, re), 0);
+        assert_eq!(offset_of!(Complex32, im), size_of::<f32>());
     }
 }
