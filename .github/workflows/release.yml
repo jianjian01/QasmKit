@@ -23,16 +23,19 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       python_version: ${{ steps.version.outputs.python_version }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Require the tag to match Cargo.toml
+      - name: Require the tag to match Cargo.toml, package.json, and WIT
         id: version
         shell: python
         run: |
+          import json
           import os
+          from pathlib import Path
           import re
           import tomllib
 
@@ -44,6 +47,29 @@ jobs:
               print(f"::error::Tag {tag} does not match workspace version v{version}")
               raise SystemExit(1)
 
+          package_paths = [
+              Path("bindings/wasm/js/package.json"),
+              Path("bindings/cli-node/package.json"),
+              *sorted(Path("bindings/cli-node/platforms").glob("*/package.json")),
+          ]
+          for package_path in package_paths:
+              pkg_data = json.loads(package_path.read_text(encoding="utf-8"))
+              pkg_version = pkg_data["version"]
+              if pkg_version != version:
+                  print(
+                      f"::error::{package_path} version {pkg_version} "
+                      f"does not match workspace version {version}"
+                  )
+                  raise SystemExit(1)
+              if package_path == Path("bindings/cli-node/package.json"):
+                  for dep_name, dep_ver in pkg_data.get("optionalDependencies", {}).items():
+                      if dep_ver != version:
+                          print(
+                              f"::error::{package_path} optionalDependency {dep_name} "
+                              f"version {dep_ver} does not match workspace version {version}"
+                          )
+                          raise SystemExit(1)
+
           # Match maturin's Cargo-semver to PEP 440 conversion for prereleases.
           m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.?(\d+))?", version)
           if not m:
@@ -52,10 +78,31 @@ jobs:
           base, pre, num = m.groups()
           pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
           python_version = f"{base}{pre_map[pre]}{num}" if pre else base
+          npm_tag = "next" if pre else "latest"
+
+          wit_header = Path("bindings/wasm/wit/qasmkit.wit").read_text(encoding="utf-8").splitlines()[0]
+          expected_wit = f"package qasmkit:qasmkit@{base};"
+          if wit_header.strip() != expected_wit:
+              print(
+                  f"::error::bindings/wasm/wit/qasmkit.wit header {wit_header!r} "
+                  f"does not match expected {expected_wit!r}"
+              )
+              raise SystemExit(1)
+
+          cmake_text = Path("bindings/c/CMakeLists.txt").read_text(encoding="utf-8")
+          cmake_match = re.search(r"project\(QasmKitC\s+VERSION\s+(\d+\.\d+\.\d+)\b", cmake_text)
+          if not cmake_match or cmake_match.group(1) != base:
+              actual = cmake_match.group(1) if cmake_match else None
+              print(
+                  f"::error::bindings/c/CMakeLists.txt version {actual!r} "
+                  f"does not match expected base version {base!r}"
+              )
+              raise SystemExit(1)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={version}\n")
               out.write(f"python_version={python_version}\n")
+              out.write(f"npm_tag={npm_tag}\n")
 
   verify:
     name: Full workspace verification
@@ -80,6 +127,320 @@ jobs:
         with:
           name: qasmkit-crates
           path: target/package/*.crate
+          if-no-files-found: error
+
+  cli-binaries:
+    name: Build CLI binary (${{ matrix.target }})
+    needs: [tag, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_ext: ''
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_ext: ''
+          - os: macos-26
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_ext: ''
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            bin_ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_ext: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal
+      - name: Build release CLI binary
+        run: cargo +1.91.0 build --release --locked --target ${{ matrix.target }} -p qasmkit-cli
+      - name: Smoke test and package CLI binary
+        shell: python
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          from pathlib import Path
+          import os
+          import re
+          import subprocess
+          import tarfile
+          import zipfile
+
+          version = os.environ["VERSION"]
+          target = os.environ["TARGET"]
+          archive_ext = os.environ["ARCHIVE_EXT"]
+          bin_ext = os.environ["BIN_EXT"]
+
+          bin_path = Path("target") / target / "release" / f"qasmkit{bin_ext}"
+          out = subprocess.run(
+              [str(bin_path), "--version"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout.strip()
+          expected = f"qasmkit {version}"
+          if out != expected:
+              raise SystemExit(f"Unexpected --version output: {out!r} != {expected!r}")
+
+          if target.endswith("-linux-gnu"):
+              ver_info = subprocess.run(
+                  ["readelf", "-V", str(bin_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              glibc_versions = [
+                  (int(major), int(minor))
+                  for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", ver_info)
+              ]
+              if glibc_versions:
+                  max_glibc = max(glibc_versions)
+                  print(f"Max required GLIBC version for {target}: {max_glibc[0]}.{max_glibc[1]}")
+                  if max_glibc > (2, 35):
+                      raise SystemExit(
+                          f"{target} requires GLIBC {max_glibc[0]}.{max_glibc[1]}, "
+                          "exceeding documented baseline 2.35"
+                      )
+
+          prefix = f"qasmkit-cli-v{version}-{target}"
+          dist_dir = Path("dist")
+          dist_dir.mkdir(exist_ok=True)
+          archive_path = dist_dir / f"{prefix}.{archive_ext}"
+
+          files = [
+              (bin_path, f"{prefix}/qasmkit{bin_ext}"),
+              (Path("LICENSE"), f"{prefix}/LICENSE"),
+              (
+                  Path("LICENSE-UNICODE"),
+                  f"{prefix}/LICENSE-UNICODE",
+              ),
+              (Path("crates/cli/README.md"), f"{prefix}/README.md"),
+          ]
+
+          if archive_ext == "tar.gz":
+              with tarfile.open(archive_path, "w:gz") as tf:
+                  for src, arcname in files:
+                      tf.add(src, arcname=arcname)
+          elif archive_ext == "zip":
+              with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for src, arcname in files:
+                      zf.write(src, arcname=arcname)
+          else:
+              raise SystemExit(f"Unsupported archive format: {archive_ext}")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-cli-${{ matrix.target }}
+          path: dist/qasmkit-cli-*
+          if-no-files-found: error
+
+  c-sdk:
+    name: Build C/C++ SDK (${{ matrix.target }})
+    needs: [tag, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os: macos-26
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal
+      - name: Build release C/C++ libraries
+        run: cargo +1.91.0 build --release --locked --target ${{ matrix.target }} -p qasmkit-c
+      - name: Install, verify, and package C/C++ SDK
+        shell: python
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          from pathlib import Path
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          import tempfile
+          import zipfile
+
+          version = os.environ["VERSION"]
+          target = os.environ["TARGET"]
+          archive_ext = os.environ["ARCHIVE_EXT"]
+
+          profile_dir = (Path("target") / target / "release").resolve()
+          prefix_name = f"qasmkit-c-v{version}-{target}"
+
+          if target.endswith("-linux-gnu"):
+              so_path = profile_dir / "libqasmkit_c.so"
+              ver_info = subprocess.run(
+                  ["readelf", "-V", str(so_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              glibc_versions = [
+                  (int(major), int(minor))
+                  for major, minor in re.findall(r"GLIBC_(\d+)\.(\d+)", ver_info)
+              ]
+              if glibc_versions:
+                  max_glibc = max(glibc_versions)
+                  print(f"Max required GLIBC version for {target}: {max_glibc[0]}.{max_glibc[1]}")
+                  if max_glibc > (2, 35):
+                      raise SystemExit(
+                          f"{target} requires GLIBC {max_glibc[0]}.{max_glibc[1]}, "
+                          "exceeding documented baseline 2.35"
+                      )
+              syms = subprocess.run(
+                  ["readelf", "-sW", str(so_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              if "@@QASMKIT_1" not in syms:
+                  raise SystemExit("Expected QASMKIT_1 symbol version in libqasmkit_c.so")
+          elif target.endswith("-apple-darwin"):
+              dylib_path = profile_dir / "libqasmkit_c.dylib"
+              install_name = subprocess.run(
+                  ["otool", "-D", str(dylib_path)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout.strip().splitlines()[-1]
+              if install_name != "@rpath/libqasmkit_c.dylib":
+                  raise SystemExit(f"Unexpected macOS install_name: {install_name!r}")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_root = Path(tmp)
+              stage_build = tmp_root / "cmake-build"
+              stage_prefix = tmp_root / prefix_name
+
+              subprocess.run(
+                  [
+                      "cmake",
+                      "-S", "bindings/c",
+                      "-B", str(stage_build),
+                      "-DQASMKIT_BUILD_TESTS=OFF",
+                      "-DQASMKIT_USE_RELEASE=ON",
+                      f"-DQASMKIT_CARGO_PROFILE_DIR={profile_dir}",
+                      "-DCMAKE_INSTALL_LIBDIR=lib",
+                      f"-DCMAKE_INSTALL_PREFIX={stage_prefix}",
+                  ],
+                  check=True,
+              )
+              subprocess.run(["cmake", "--install", str(stage_build)], check=True)
+
+              shutil.copy2("LICENSE", stage_prefix / "LICENSE")
+              shutil.copy2("LICENSE-UNICODE", stage_prefix / "LICENSE-UNICODE")
+              shutil.copy2("docs/c-cpp.md", stage_prefix / "README.md")
+
+              # Smoke test downstream find_package(QasmKit) against the staged SDK.
+              consumer_src = tmp_root / "consumer"
+              consumer_build = tmp_root / "consumer-build"
+              consumer_src.mkdir()
+              (consumer_src / "CMakeLists.txt").write_text(
+                  "\n".join([
+                      "cmake_minimum_required(VERSION 3.16)",
+                      "project(qasmkit_sdk_smoke LANGUAGES C CXX)",
+                      "find_package(QasmKit REQUIRED)",
+                      "add_executable(sdk_smoke main.cpp)",
+                      "set_target_properties(sdk_smoke PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)",
+                      "target_link_libraries(sdk_smoke PRIVATE QasmKit::qasmkit)",
+                      "if(WIN32)",
+                      "  add_custom_command(TARGET sdk_smoke POST_BUILD",
+                      "    COMMAND ${CMAKE_COMMAND} -E copy_if_different",
+                      "      $<TARGET_FILE:QasmKit::qasmkit> $<TARGET_FILE_DIR:sdk_smoke>)",
+                      "endif()",
+                  ]) + "\n",
+                  encoding="utf-8",
+              )
+              (consumer_src / "main.cpp").write_text(
+                  "#include <qasmkit.hpp>\n"
+                  "#include <cassert>\n"
+                  "int main() {\n"
+                  "    auto res = qasmkit::analyze(\"OPENQASM 2.0;\\nqreg q[1];\\n\");\n"
+                  "    assert(res.ok());\n"
+                  "    return 0;\n"
+                  "}\n",
+                  encoding="utf-8",
+              )
+              subprocess.run(
+                  [
+                      "cmake",
+                      "-S", str(consumer_src),
+                      "-B", str(consumer_build),
+                      f"-DCMAKE_PREFIX_PATH={stage_prefix}",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  ["cmake", "--build", str(consumer_build), "--config", "Release"],
+                  check=True,
+              )
+              suffix = ".exe" if os.name == "nt" else ""
+              exe = next(
+                  p for p in [
+                      consumer_build / f"sdk_smoke{suffix}",
+                      consumer_build / "Release" / f"sdk_smoke{suffix}",
+                  ]
+                  if p.is_file()
+              )
+              subprocess.run([str(exe)], check=True)
+
+              dist_dir = Path("dist")
+              dist_dir.mkdir(exist_ok=True)
+              archive_path = dist_dir / f"{prefix_name}.{archive_ext}"
+              staged_files = sorted(p for p in stage_prefix.rglob("*") if p.is_file())
+              if archive_ext == "tar.gz":
+                  with tarfile.open(archive_path, "w:gz") as tf:
+                      for src in staged_files:
+                          arcname = f"{prefix_name}/{src.relative_to(stage_prefix).as_posix()}"
+                          tf.add(src, arcname=arcname)
+              elif archive_ext == "zip":
+                  with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                      for src in staged_files:
+                          arcname = f"{prefix_name}/{src.relative_to(stage_prefix).as_posix()}"
+                          zf.write(src, arcname=arcname)
+              else:
+                  raise SystemExit(f"Unsupported archive format: {archive_ext}")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-c-${{ matrix.target }}
+          path: dist/qasmkit-c-*
           if-no-files-found: error
 
   publish-crates:
@@ -167,9 +528,218 @@ jobs:
           packages-dir: dist/python
           skip-existing: true
 
+  publish-npm:
+    name: Publish WebAssembly package to npm
+    needs: [tag, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/qasmkit
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-wasm-npm
+          path: dist/npm
+      - name: Verify and publish npm tarball
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          NPM_TAG: ${{ needs.tag.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          npm --version
+          tarball="dist/npm/qasmkit-${VERSION}.tgz"
+          test -f "${tarball}"
+          if published_integrity="$(npm view "qasmkit@${VERSION}" dist.integrity 2>/dev/null)" && [ -n "${published_integrity}" ]; then
+            local_integrity="sha512-$(openssl dgst -sha512 -binary "${tarball}" | openssl base64 -A)"
+            if [ "${published_integrity}" != "${local_integrity}" ]; then
+              echo "::warning::qasmkit@${VERSION} is already published on npm with different integrity (${published_integrity} != ${local_integrity})"
+            else
+              echo "Skipping qasmkit@${VERSION}: already published on npm with matching integrity"
+            fi
+            exit 0
+          fi
+          npm publish "${tarball}" --provenance --access public --tag "${NPM_TAG}"
+
+  package-npm-cli:
+    name: Package native CLI npm distributions
+    needs: [tag, verify, cli-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qasmkit-cli-*
+          merge-multiple: true
+          path: dist/cli
+      - name: Package Node CLI distributions
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 bindings/cli-node/scripts/package_release.py \
+            --version "${VERSION}" --artifacts dist/cli --output dist/node-cli
+          mkdir -p dist/npm-cli
+          for package_dir in dist/node-cli/*; do
+            npm pack "${package_dir}" --pack-destination dist/npm-cli
+          done
+          test "$(find dist/npm-cli -name '*.tgz' | wc -l)" -eq 6
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-node-npm
+          path: dist/npm-cli/*.tgz
+          if-no-files-found: error
+
+  verify-npm-cli:
+    name: Verify native CLI npm install (${{ matrix.platform }})
+    needs: [tag, package-npm-cli]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x64
+          - os: macos-26
+            platform: darwin-arm64
+          - os: windows-latest
+            platform: win32-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-node-npm
+          path: dist/npm-cli
+      - name: Verify installed native CLI and npx entry point
+        shell: python
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+
+          version = os.environ["VERSION"]
+          platform = os.environ["PLATFORM"]
+          npm = shutil.which("npm")
+          if not npm:
+              raise SystemExit("npm executable not found on PATH")
+
+          main_tarball = Path(f"dist/npm-cli/qasmkit-cli-{version}.tgz").resolve()
+          platform_tarball = Path(f"dist/npm-cli/qasmkit-cli-{platform}-{version}.tgz").resolve()
+          for tarball in (main_tarball, platform_tarball):
+              if not tarball.is_file():
+                  raise SystemExit(f"Missing tarball: {tarball}")
+
+          with tempfile.TemporaryDirectory() as work_str:
+              work = Path(work_str)
+              subprocess.run([npm, "init", "-y"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+              subprocess.run(
+                  [
+                      npm,
+                      "install",
+                      "--offline",
+                      "--no-audit",
+                      "--no-fund",
+                      str(main_tarball),
+                      str(platform_tarball),
+                  ],
+                  cwd=work,
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              out = subprocess.run(
+                  [npm, "exec", "--offline", "--", "qasmkit", "--version"],
+                  cwd=work,
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout.strip()
+              expected = f"qasmkit {version}"
+              if out != expected:
+                  raise SystemExit(f"Unexpected --version output: {out!r} != {expected!r}")
+
+              (work / "bell.qasm").write_text(
+                  'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\ncreg c[2];\n'
+                  "h q[0];\ncx q[0],q[1];\nmeasure q -> c;\n",
+                  encoding="utf-8",
+              )
+              subprocess.run(
+                  [npm, "exec", "--offline", "--", "qasmkit", "check", "--strict", "bell.qasm"],
+                  cwd=work,
+                  check=True,
+              )
+
+  publish-npm-cli:
+    name: Publish native CLI packages to npm
+    needs: [tag, verify, package-npm-cli, verify-npm-cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@qasmkit/cli
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-node-npm
+          path: dist/npm-cli
+      - name: Publish platform packages and the main CLI
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          NPM_TAG: ${{ needs.tag.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          npm --version
+          publish_package() {
+            local package="$1"
+            local tarball="$2"
+            local published_integrity local_integrity
+            if published_integrity="$(npm view "${package}@${VERSION}" dist.integrity 2>/dev/null)" && [ -n "${published_integrity}" ]; then
+              local_integrity="sha512-$(openssl dgst -sha512 -binary "${tarball}" | openssl base64 -A)"
+              if [ "${published_integrity}" != "${local_integrity}" ]; then
+                echo "::warning::${package}@${VERSION} is already published on npm with different integrity (${published_integrity} != ${local_integrity})"
+              else
+                echo "Skipping ${package}@${VERSION}: already published on npm with matching integrity"
+              fi
+              return
+            fi
+            npm publish "${tarball}" --provenance --access public --tag "${NPM_TAG}"
+          }
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            publish_package "@qasmkit/cli-${platform}" \
+              "dist/npm-cli/qasmkit-cli-${platform}-${VERSION}.tgz"
+          done
+          publish_package "@qasmkit/cli" "dist/npm-cli/qasmkit-cli-${VERSION}.tgz"
+
   github-release:
     name: Publish GitHub release
-    needs: [tag, verify, rust-crates, publish-crates, publish-pypi]
+    needs: [tag, verify, rust-crates, cli-binaries, c-sdk, package-npm-cli, verify-npm-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -185,15 +755,49 @@ jobs:
         with:
           name: qasmkit-crates
           path: dist/crates
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qasmkit-cli-*
+          merge-multiple: true
+          path: dist/cli
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qasmkit-c-*
+          merge-multiple: true
+          path: dist/c-sdk
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-wasm-npm
+          path: dist/wasm-npm
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-node-npm
+          path: dist/npm-cli
+      - uses: actions/download-artifact@v8
+        with:
+          name: qasmkit-wasm-wasi
+          path: dist/wasm-wasi
       - name: Verify the release files
         env:
           VERSION: ${{ needs.tag.outputs.version }}
           PYTHON_VERSION: ${{ needs.tag.outputs.python_version }}
         run: |
           set -euo pipefail
+          mv dist/wasm-wasi/qasmkit_wasm_wasip2.wasm "dist/wasm-wasi/qasmkit-wasm-v${VERSION}-wasip2.wasm"
           test "$(find dist/python -name '*.whl' | wc -l)" -eq 4
           test "$(find dist/python -name '*.tar.gz' | wc -l)" -eq 1
           test "$(find dist/crates -name '*.crate' | wc -l)" -eq 7
+          test "$(find dist/cli -name '*.tar.gz' | wc -l)" -eq 4
+          test "$(find dist/cli -name '*.zip' | wc -l)" -eq 1
+          test "$(find dist/c-sdk -name '*.tar.gz' | wc -l)" -eq 4
+          test "$(find dist/c-sdk -name '*.zip' | wc -l)" -eq 1
+          test -f "dist/wasm-npm/qasmkit-${VERSION}.tgz"
+          test "$(find dist/npm-cli -name '*.tgz' | wc -l)" -eq 6
+          test -f "dist/npm-cli/qasmkit-cli-${VERSION}.tgz"
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            test -f "dist/npm-cli/qasmkit-cli-${platform}-${VERSION}.tgz"
+          done
+          test -f "dist/wasm-wasi/qasmkit-wasm-v${VERSION}-wasip2.wasm"
           for wheel in dist/python/*.whl; do
             [[ "$(basename "$wheel")" == "qasmkit-${PYTHON_VERSION}-"* ]] || {
               echo "::error::Unexpected wheel version: $wheel"
@@ -204,6 +808,18 @@ jobs:
           for crate in dist/crates/*.crate; do
             [[ "$(basename "$crate")" == *"-${VERSION}.crate" ]] || {
               echo "::error::Unexpected crate version: $crate"
+              exit 1
+            }
+          done
+          for archive in dist/cli/*; do
+            [[ "$(basename "$archive")" == "qasmkit-cli-v${VERSION}-"* ]] || {
+              echo "::error::Unexpected CLI archive version: $archive"
+              exit 1
+            }
+          done
+          for archive in dist/c-sdk/*; do
+            [[ "$(basename "$archive")" == "qasmkit-c-v${VERSION}-"* ]] || {
+              echo "::error::Unexpected C/C++ SDK archive version: $archive"
               exit 1
             }
           done

@@ -125,7 +125,7 @@ jobs:
               assert not any("__pycache__" in path for path in archive.namelist())
               for name, source in [
                   ("LICENSE", Path("LICENSE")),
-                  ("LICENSE-UNICODE", Path("crates/qasm3/src/lexer/LICENSE-UNICODE")),
+                  ("LICENSE-UNICODE", Path("LICENSE-UNICODE")),
               ]:
                   entry, = [p for p in archive.namelist() if p.endswith("/licenses/" + name)]
                   assert archive.read(entry) == source.read_bytes(), name
@@ -200,3 +200,291 @@ jobs:
           python -m pip install --no-index --pre --find-links dist --only-binary=:all: qasmkit
           python -I -m unittest discover -s bindings/python/tests
           python -I bindings/python/tests/typed_usage.py
+
+  node-cli:
+    name: Node.js CLI packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test native binary selection and launcher errors
+        run: npm --prefix bindings/cli-node test
+      - name: Test package archives and installed npx entry point
+        run: npm --prefix bindings/cli-node run test:packaging
+
+  wasm:
+    name: WebAssembly (JS/TS + WASI Preview 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Rust 1.91.0 and WebAssembly targets
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal --component clippy
+          rustup target add wasm32-unknown-unknown wasm32-wasip2 --toolchain 1.91.0
+      - name: Install WASM toolchain (wasm-bindgen, wasm-tools, binaryen, wasmtime)
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130,wasm-tools@1.264.0,binaryen,wasmtime
+      - name: Run host unit and integration tests for qasmkit-wasm
+        run: cargo +1.91.0 test --locked -p qasmkit-wasm
+      - name: Lint JS and WASI targets with clippy
+        run: |
+          cargo +1.91.0 clippy --locked --target wasm32-unknown-unknown -p qasmkit-wasm --features js -- -D warnings
+          cargo +1.91.0 clippy --locked --target wasm32-wasip2 -p qasmkit-wasm --features wasi -- -D warnings
+      - name: Verify js and wasi features are mutually exclusive
+        run: |
+          set +e
+          output="$(cargo +1.91.0 check --locked -p qasmkit-wasm --features js,wasi 2>&1)"
+          status=$?
+          set -e
+          if [ "${status}" -eq 0 ]; then
+            echo "::error::Expected --features js,wasi to fail compilation"
+            exit 1
+          fi
+          if ! grep -Fq 'features `js` and `wasi` are mutually exclusive' <<<"${output}"; then
+            echo "::error::Expected mutual-exclusion compile_error!, got:"
+            printf '%s\n' "${output}"
+            exit 1
+          fi
+      - name: Build and optimize JS/TS WebAssembly bundle
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo +1.91.0 build --locked --target wasm32-unknown-unknown -p qasmkit-wasm --features js --profile release-wasm
+          wasm-bindgen --target web \
+            --out-dir bindings/wasm/js/pkg \
+            --out-name qasmkit_wasm \
+            target/wasm32-unknown-unknown/release-wasm/qasmkit_wasm.wasm
+          wasm-opt -O3 \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --strip-debug \
+            bindings/wasm/js/pkg/qasmkit_wasm_bg.wasm \
+            -o bindings/wasm/js/pkg/qasmkit_wasm_bg.wasm
+      - name: Run Node.js end-to-end tests
+        run: npm --prefix bindings/wasm/js test
+      - name: Verify docs/wasm.md JavaScript examples
+        run: node scripts/verify-wasm-doc-examples.mjs
+      - name: Check TypeScript declarations
+        run: |
+          npx --yes -p typescript@5.8.3 tsc \
+            --noEmit --strict --target es2023 \
+            --module nodenext --moduleResolution nodenext \
+            bindings/wasm/js/tests/typed_usage.ts
+      - name: Pack npm distribution tarball
+        run: |
+          set -euo pipefail
+          cp LICENSE bindings/wasm/js/LICENSE
+          cp LICENSE-UNICODE bindings/wasm/js/LICENSE-UNICODE
+          mkdir -p dist/npm
+          npm pack ./bindings/wasm/js --pack-destination dist/npm
+          rm -f bindings/wasm/js/LICENSE bindings/wasm/js/LICENSE-UNICODE
+      - name: Verify installed npm tarball
+        run: |
+          set -euo pipefail
+          tarball="$(realpath dist/npm/qasmkit-*.tgz)"
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          cd "${work}"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "${tarball}" >/dev/null
+          cat <<'EOF' > smoke.mjs
+          import assert from "node:assert/strict";
+          import { readFile } from "node:fs/promises";
+          import { fileURLToPath } from "node:url";
+          import { init, analyze, QasmKitWorker } from "qasmkit";
+
+          const wasmUrl = import.meta.resolve("qasmkit/wasm");
+          const wasmBytes = await readFile(fileURLToPath(wasmUrl));
+          assert.ok(wasmBytes.byteLength > 0);
+          await init(wasmBytes);
+
+          const res = analyze(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];',
+          );
+          assert.equal(res.ok, true);
+          assert.equal(res.version, "3.0");
+          res.free();
+
+          const worker = await QasmKitWorker.create();
+          try {
+            assert.equal(await worker.detectVersion("OPENQASM 2.0;\nqreg q[1];"), "2.0");
+          } finally {
+            await worker.terminate();
+          }
+          EOF
+          node smoke.mjs
+      - name: Build and validate WASI Preview 2 component
+        run: |
+          set -euo pipefail
+          cargo +1.91.0 build --locked --target wasm32-wasip2 -p qasmkit-wasm --features wasi --profile release-wasm
+          component="target/wasm32-wasip2/release-wasm/qasmkit_wasm.wasm"
+          wasm-tools validate --features all "${component}"
+          wasmtime run --invoke \
+            'qasm2-to-qasm3("OPENQASM 2.0; include \"qelib1.inc\"; qreg q[2]; h q[0]; cx q[0], q[1];", none)' \
+            "${component}"
+          mkdir -p dist/wasi
+          cp "${component}" dist/wasi/qasmkit_wasm_wasip2.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-wasm-npm
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qasmkit-wasm-wasi
+          path: dist/wasi/qasmkit_wasm_wasip2.wasm
+          if-no-files-found: error
+
+  c-bindings:
+    name: C11 / C++17 bindings on ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: linux-x86_64
+          - os: macos-26
+            label: macos-arm64
+          - os: windows-latest
+            label: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal --component clippy
+      - name: Check C header drift and feature clippy
+        if: runner.os == 'Linux'
+        run: |
+          cargo +1.91.0 run --locked -p qasmkit-c --features gen-header --bin qasmkit-gen-header -- --check
+          cargo +1.91.0 clippy --locked -p qasmkit-c --all-targets --features gen-header,test-hooks -- -D warnings
+      - name: Run Rust FFI and panic-isolation tests
+        run: cargo +1.91.0 test --locked -p qasmkit-c --features test-hooks
+      - name: Build C/C++ shared and static libraries
+        run: cargo +1.91.0 build --locked -p qasmkit-c
+      - name: Verify shared library metadata (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          readelf -sW target/debug/libqasmkit_c.so | grep -q '@@QASMKIT_1'
+      - name: Verify shared library install_name (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          id="$(otool -D target/debug/libqasmkit_c.dylib | tail -n 1)"
+          test "${id}" = "@rpath/libqasmkit_c.dylib"
+      - name: Build and run CMake / CTest C11 and C++17 suites
+        run: |
+          cmake -S bindings/c -B build/c-tests
+          cmake --build build/c-tests --config Debug
+          ctest --test-dir build/c-tests -C Debug --output-on-failure
+      - name: Verify cmake --install and downstream find_package(QasmKit)
+        shell: python
+        run: |
+          from pathlib import Path
+          import os
+          import subprocess
+          import sys
+          import tempfile
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              install_prefix = root / "install"
+              install_build = root / "install-build"
+              consumer_src = root / "consumer"
+              consumer_build = root / "consumer-build"
+              consumer_src.mkdir()
+
+              cmake_args = [
+                  "cmake",
+                  "-S", "bindings/c",
+                  "-B", str(install_build),
+                  "-DQASMKIT_BUILD_TESTS=OFF",
+                  f"-DCMAKE_INSTALL_PREFIX={install_prefix}",
+              ]
+              if sys.platform == "linux":
+                  # Exercise Debian/Ubuntu multiarch libdir layout.
+                  cmake_args.append("-DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu")
+              subprocess.run(cmake_args, check=True)
+              subprocess.run(["cmake", "--install", str(install_build)], check=True)
+
+              (consumer_src / "CMakeLists.txt").write_text(
+                  "\n".join([
+                      "cmake_minimum_required(VERSION 3.16)",
+                      "project(qasmkit_consumer LANGUAGES C CXX)",
+                      "find_package(QasmKit REQUIRED)",
+                      "add_executable(c_shared main.c)",
+                      "set_target_properties(c_shared PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)",
+                      "target_link_libraries(c_shared PRIVATE QasmKit::qasmkit)",
+                      "add_executable(cpp_static main.cpp)",
+                      "set_target_properties(cpp_static PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)",
+                      "target_link_libraries(cpp_static PRIVATE QasmKit::qasmkit_static)",
+                      "if(WIN32)",
+                      "  add_custom_command(TARGET c_shared POST_BUILD",
+                      "    COMMAND ${CMAKE_COMMAND} -E copy_if_different",
+                      "      $<TARGET_FILE:QasmKit::qasmkit> $<TARGET_FILE_DIR:c_shared>)",
+                      "endif()",
+                  ]) + "\n",
+                  encoding="utf-8",
+              )
+              (consumer_src / "main.c").write_text(
+                  "#include <qasmkit.h>\n"
+                  "#include <assert.h>\n"
+                  "int main(void) {\n"
+                  "    assert(qk_abi_major() == QASMKIT_ABI_MAJOR);\n"
+                  "    assert(qk_abi_minor() == QASMKIT_ABI_MINOR);\n"
+                  "    return 0;\n"
+                  "}\n",
+                  encoding="utf-8",
+              )
+              (consumer_src / "main.cpp").write_text(
+                  "#include <qasmkit.hpp>\n"
+                  "#include <cassert>\n"
+                  "int main() {\n"
+                  "    auto res = qasmkit::analyze(\"OPENQASM 2.0;\\nqreg q[1];\\n\");\n"
+                  "    assert(res.ok());\n"
+                  "    return 0;\n"
+                  "}\n",
+                  encoding="utf-8",
+              )
+
+              subprocess.run(
+                  [
+                      "cmake",
+                      "-S", str(consumer_src),
+                      "-B", str(consumer_build),
+                      f"-DCMAKE_PREFIX_PATH={install_prefix}",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  ["cmake", "--build", str(consumer_build), "--config", "Debug"],
+                  check=True,
+              )
+
+              def find_exe(name: str) -> Path:
+                  suffix = ".exe" if os.name == "nt" else ""
+                  for candidate in [
+                      consumer_build / f"{name}{suffix}",
+                      consumer_build / "Debug" / f"{name}{suffix}",
+                  ]:
+                      if candidate.is_file():
+                          return candidate
+                  raise SystemExit(f"Missing built executable {name}")
+
+              subprocess.run([str(find_exe("c_shared"))], check=True)
+              subprocess.run([str(find_exe("cpp_static"))], check=True)
